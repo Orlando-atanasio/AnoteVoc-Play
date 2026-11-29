@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.anotevoce.app.AnoteVoceUnitTest" tests="6" skipped="0" failures="0" errors="0" timestamp="2026-11-28T23:25:15" hostname="DESKTOP-G7T39AD" time="0.359">
+  <properties/>
+  <testcase name="backupManager_encryptDecryptAndParseRoundTrip" classname="com.anotevoce.app.AnoteVoceUnitTest" time="0.243"/>
+  <testcase name="note_displayTitleAndSnippet_fallbackCorrectly" classname="com.anotevoce.app.AnoteVoceUnitTest" time="0.037"/>
+  <testcase name="folderNoteCounts_computesTotalAndPerFolderAccurately" classname="com.anotevoce.app.AnoteVoceUnitTest" time="0.006"/>
+  <testcase name="markdownVisualTransformation_hidesDelimitersAndMapsOffsetsSafely" classname="com.anotevoce.app.AnoteVoceUnitTest" time="0.069"/>
+  <testcase name="note_displayTitleAndSnippet_cleansMarkdownAndChecklist" classname="com.anotevoce.app.AnoteVoceUnitTest" time="0.001"/>
+  <testcase name="paperTonesAndPatterns_haveExpectedDefaultsAndEntries" classname="com.anotevoce.app.AnoteVoceUnitTest" time="0.001"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
