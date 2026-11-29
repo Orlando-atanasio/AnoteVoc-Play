@@ -1,0 +1,1871 @@
+package com.anotevoce.app.presentation
+
+import android.content.Intent
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.automirrored.filled.Notes
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.anotevoce.app.AnoteVoceApp
+import com.anotevoce.app.R
+import com.anotevoce.app.backup.BackupManager
+import com.anotevoce.app.backup.BackupSnapshot
+import com.anotevoce.app.domain.model.*
+import com.anotevoce.app.presentation.theme.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(
+    app: AnoteVoceApp,
+    sharedNote: Pair<String, String>? = null,
+    onClearSharedNote: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+
+    var activeView by remember { mutableStateOf("all") } // "all", "pinned", "trash", "folder:ID", "pro", "settings", "tips"
+    var activeFolderId by remember { mutableStateOf<String?>(null) }
+    var editingNoteId by remember { mutableStateOf<String?>(null) }
+    var isCreatingNewNote by remember { mutableStateOf(false) }
+
+    var targetFolderForNewNote by remember { mutableStateOf<String?>(null) }
+    var sharedTitle by remember { mutableStateOf("") }
+    var sharedContent by remember { mutableStateOf("") }
+    var showShareFolderPickerDialog by remember { mutableStateOf(false) }
+
+    // Busca de pastas na gaveta lateral
+    var isDrawerSearchVisible by remember { mutableStateOf(false) }
+    var drawerFolderQuery by remember { mutableStateOf("") }
+
+    // Painters de papel de parede pré-carregados para renderização ultra-rápida na grade
+    val floralPainter = painterResource(id = R.drawable.papel_floral)
+    val luaPainter = painterResource(id = R.drawable.papel_lua)
+    val salviaPainter = painterResource(id = R.drawable.papel_salvia)
+    val terracotaPainter = painterResource(id = R.drawable.papel_terracota)
+
+    val getPaperPainter: (PaperTone) -> Painter? = { tone ->
+        when (tone) {
+            PaperTone.BOTANICO_FLORAL -> floralPainter
+            PaperTone.LUA_NUVENS -> luaPainter
+            PaperTone.SALVIA_BOTANICA -> salviaPainter
+            PaperTone.AREIA_TERRACOTA -> terracotaPainter
+            else -> null
+        }
+    }
+
+    // Ao receber nota compartilhada de outro app, abre diálogo de escolha de pasta antes de salvar
+    LaunchedEffect(sharedNote) {
+        if (sharedNote != null) {
+            sharedTitle = sharedNote.first
+            sharedContent = sharedNote.second
+            showShareFolderPickerDialog = true
+            onClearSharedNote()
+        }
+    }
+
+    val folders by app.notesRepository.getActiveFolders().collectAsState(initial = emptyList())
+    val deletedFolders by app.notesRepository.getDeletedFolders().collectAsState(initial = emptyList())
+    val allActiveNotes by app.notesRepository.getAllActiveNotes().collectAsState(initial = emptyList())
+    val deletedNotes by app.notesRepository.getDeletedNotes().collectAsState(initial = emptyList())
+    val pinnedNotes = remember(allActiveNotes) {
+        allActiveNotes.filter { it.isPinned }
+    }
+    val folderNoteCounts = remember(allActiveNotes) {
+        allActiveNotes.groupingBy { it.folderId }.eachCount()
+    }
+    val viewMode by app.userPreferencesRepository.viewMode.collectAsState(initial = "list")
+    val currentTheme by app.userPreferencesRepository.theme.collectAsState(initial = "day")
+
+    val visibleFolders = remember(folders, drawerFolderQuery) {
+        if (drawerFolderQuery.isBlank()) folders
+        else {
+            val q = app.notesRepository.normalizeText(drawerFolderQuery)
+            folders.filter { app.notesRepository.normalizeText(it.name).contains(q) }
+        }
+    }
+
+    val notes = remember(activeView, activeFolderId, allActiveNotes, pinnedNotes, deletedNotes) {
+        when {
+            activeView == "pinned" -> pinnedNotes
+            activeView == "trash" -> deletedNotes
+            activeFolderId != null -> allActiveNotes.filter { it.folderId == activeFolderId }
+            else -> allActiveNotes
+        }
+    }
+
+    var isSearchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    // Lista de Notas Filtradas (busca pesada roda em Dispatchers.Default)
+    val filteredNotes by produceState(initialValue = notes, notes, searchQuery) {
+        if (searchQuery.isBlank()) {
+            value = notes
+        } else {
+            value = withContext(Dispatchers.Default) {
+                val q = app.notesRepository.normalizeText(searchQuery)
+                notes.filter {
+                    app.notesRepository.normalizeText(it.title).contains(q) ||
+                        app.notesRepository.normalizeText(it.content).contains(q)
+                }
+            }
+        }
+    }
+
+    // Seleção múltipla de notas (para exclusão rápida, etc.)
+    val selectedNoteIds = remember { mutableStateListOf<String>() }
+    val isSelectionMode = selectedNoteIds.isNotEmpty()
+    var showBatchDeleteConfirmDialog by remember { mutableStateOf(false) }
+
+    // Intercepta botão voltar do celular se o modo de seleção estiver ativo
+    BackHandler(enabled = isSelectionMode) {
+        selectedNoteIds.clear()
+    }
+
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+
+    var showRenameFolderDialog by remember { mutableStateOf(false) }
+    var folderToRename by remember { mutableStateOf<Folder?>(null) }
+    var renameFolderName by remember { mutableStateOf("") }
+
+    var showDeleteFolderDialog by remember { mutableStateOf(false) }
+    var folderToDelete by remember { mutableStateOf<Folder?>(null) }
+
+    var showClearTrashDialog by remember { mutableStateOf(false) }
+    var trashNoteSelectedForAction by remember { mutableStateOf<Note?>(null) }
+
+    var showBackupDialog by remember { mutableStateOf(false) }
+    var backupPassword by remember { mutableStateOf("") }
+    var restorePassword by remember { mutableStateOf("") }
+    var showRestorePasswordDialog by remember { mutableStateOf(false) }
+    var pendingRestoreContent by remember { mutableStateOf("") }
+    var pendingBackupPayload by remember { mutableStateOf<String?>(null) }
+
+    val createBackupFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null && pendingBackupPayload != null) {
+            val payload = pendingBackupPayload!!
+            pendingBackupPayload = null
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { os ->
+                            os.write(payload.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                    Toast.makeText(context, "Backup salvo com sucesso no aparelho!", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Erro ao salvar arquivo: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        } else {
+            pendingBackupPayload = null
+        }
+    }
+
+    suspend fun restoreBackupSnapshot(snapshot: BackupSnapshot) {
+        app.notesRepository.restoreSnapshot(snapshot)
+        app.userPreferencesRepository.setTheme(snapshot.theme)
+        app.userPreferencesRepository.setViewMode(snapshot.viewMode)
+        app.userPreferencesRepository.setDefaultPaper(snapshot.defaultPaper)
+        app.userPreferencesRepository.setFontSize(snapshot.fontSize)
+    }
+
+    val restoreFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val content = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                    }
+                    if (content.contains("\"encrypted\":true")) {
+                        pendingRestoreContent = content
+                        showRestorePasswordDialog = true
+                    } else {
+                        val snapshot = withContext(Dispatchers.Default) {
+                            BackupManager.parseJsonSnapshot(content)
+                        }
+                        restoreBackupSnapshot(snapshot)
+                        Toast.makeText(context, "Backup restaurado com sucesso!", Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Erro ao ler arquivo de backup: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    // Diálogos Globais (renderizados no topo para nunca ficarem ocultos sob outras telas)
+    if (showBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { showBackupDialog = false },
+            title = { Text("Backup Local do Dispositivo") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "O backup é 100% offline e salvo no seu próprio aparelho em formato seguro (.avb).",
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedTextField(
+                        value = backupPassword,
+                        onValueChange = { backupPassword = it },
+                        label = { Text("Senha para criptografar (opcional)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                val allFolders = app.notesRepository.getAllFoldersList()
+                                val allNotes = app.notesRepository.getAllNotesList()
+                                val curTheme = app.userPreferencesRepository.theme.first()
+                                val curViewMode = app.userPreferencesRepository.viewMode.first()
+                                val curPaper = app.userPreferencesRepository.defaultPaper.first()
+                                val curFontSize = app.userPreferencesRepository.fontSize.first()
+
+                                val snapshot = BackupSnapshot(
+                                    notes = allNotes,
+                                    folders = allFolders,
+                                    theme = curTheme,
+                                    viewMode = curViewMode,
+                                    defaultPaper = curPaper,
+                                    fontSize = curFontSize
+                                )
+
+                                val finalPayload = withContext(Dispatchers.Default) {
+                                    val json = BackupManager.createJsonSnapshot(snapshot)
+                                    if (backupPassword.isNotBlank()) {
+                                        BackupManager.encryptPayload(json, backupPassword)
+                                    } else {
+                                        json
+                                    }
+                                }
+
+                                pendingBackupPayload = finalPayload
+                                showBackupDialog = false
+                                backupPassword = ""
+                                createBackupFileLauncher.launch("AnoteVoce_backup_${System.currentTimeMillis()}.avb")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Salvar no Aparelho (.avb)")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val allFolders = app.notesRepository.getAllFoldersList()
+                                val allNotes = app.notesRepository.getAllNotesList()
+                                val curTheme = app.userPreferencesRepository.theme.first()
+                                val curViewMode = app.userPreferencesRepository.viewMode.first()
+                                val curPaper = app.userPreferencesRepository.defaultPaper.first()
+                                val curFontSize = app.userPreferencesRepository.fontSize.first()
+
+                                val snapshot = BackupSnapshot(
+                                    notes = allNotes,
+                                    folders = allFolders,
+                                    theme = curTheme,
+                                    viewMode = curViewMode,
+                                    defaultPaper = curPaper,
+                                    fontSize = curFontSize
+                                )
+
+                                val finalPayload = withContext(Dispatchers.Default) {
+                                    val json = BackupManager.createJsonSnapshot(snapshot)
+                                    if (backupPassword.isNotBlank()) {
+                                        BackupManager.encryptPayload(json, backupPassword)
+                                    } else {
+                                        json
+                                    }
+                                }
+
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "AnoteVoce_backup_${System.currentTimeMillis()}.avb")
+                                    putExtra(Intent.EXTRA_TEXT, finalPayload)
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "Compartilhar Backup AnoteVocê"))
+                                showBackupDialog = false
+                                backupPassword = ""
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Compartilhar Backup")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showBackupDialog = false
+                            restoreFileLauncher.launch("*/*")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CloudUpload, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Restaurar Arquivo de Backup (.avb)")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBackupDialog = false }) { Text("Fechar") }
+            }
+        )
+    }
+
+    if (showRestorePasswordDialog) {
+        AlertDialog(
+            onDismissRequest = { showRestorePasswordDialog = false },
+            title = { Text("Backup Criptografado") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Este backup está protegido por senha. Digite a senha para restaurar:", fontSize = 13.sp)
+                    OutlinedTextField(
+                        value = restorePassword,
+                        onValueChange = { restorePassword = it },
+                        label = { Text("Senha do backup") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            try {
+                                val snapshot = withContext(Dispatchers.Default) {
+                                    val decryptedJson = BackupManager.decryptPayload(pendingRestoreContent, restorePassword)
+                                    BackupManager.parseJsonSnapshot(decryptedJson)
+                                }
+                                restoreBackupSnapshot(snapshot)
+                                Toast.makeText(context, "Backup restaurado com sucesso!", Toast.LENGTH_LONG).show()
+                                showRestorePasswordDialog = false
+                                restorePassword = ""
+                                pendingRestoreContent = ""
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Senha incorreta ou arquivo inválido!", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                ) { Text("Descriptografar e Restaurar") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showRestorePasswordDialog = false
+                    restorePassword = ""
+                    pendingRestoreContent = ""
+                }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (showClearTrashDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearTrashDialog = false },
+            title = { Text("Esvaziar lixeira") },
+            text = { Text("Deseja apagar definitivamente todas as notas e pastas da lixeira? Esta ação não pode ser desfeita.") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        scope.launch {
+                            app.notesRepository.clearTrash()
+                            showClearTrashDialog = false
+                            Toast.makeText(context, "Lixeira esvaziada", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) { Text("Esvaziar tudo") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearTrashDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (showBatchDeleteConfirmDialog) {
+        val count = selectedNoteIds.size
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirmDialog = false },
+            title = { Text(if (activeView == "trash") "Excluir definitivamente" else "Mover para lixeira") },
+            text = {
+                Text(
+                    if (activeView == "trash")
+                        "Deseja excluir definitivamente $count ${if (count == 1) "nota" else "notas"}? Esta ação não pode ser desfeita."
+                    else
+                        "Deseja mover $count ${if (count == 1) "nota selecionada" else "notas selecionadas"} para a lixeira?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        val idsToDelete = selectedNoteIds.toList()
+                        scope.launch {
+                            if (activeView == "trash") {
+                                app.notesRepository.deletePermanentlyBatch(idsToDelete)
+                                Toast.makeText(context, "$count ${if (count == 1) "nota excluída" else "notas excluídas"} definitivamente", Toast.LENGTH_SHORT).show()
+                            } else {
+                                app.notesRepository.moveToTrashBatch(idsToDelete)
+                                Toast.makeText(context, "$count ${if (count == 1) "nota movida" else "notas movidas"} para a lixeira", Toast.LENGTH_SHORT).show()
+                            }
+                            selectedNoteIds.clear()
+                            showBatchDeleteConfirmDialog = false
+                        }
+                    }
+                ) {
+                    Text(if (activeView == "trash") "Excluir de vez" else "Mover para lixeira")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirmDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (trashNoteSelectedForAction != null) {
+        AlertDialog(
+            onDismissRequest = { trashNoteSelectedForAction = null },
+            title = { Text(trashNoteSelectedForAction!!.displayTitle) },
+            text = { Text("Escolha o que deseja fazer com esta nota apagada:") },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            val id = trashNoteSelectedForAction!!.id
+                            scope.launch {
+                                app.notesRepository.deletePermanently(id)
+                                trashNoteSelectedForAction = null
+                                Toast.makeText(context, "Nota excluída definitivamente", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    ) {
+                        Text("Excluir de vez", color = MaterialTheme.colorScheme.error)
+                    }
+                    Button(
+                        onClick = {
+                            val id = trashNoteSelectedForAction!!.id
+                            scope.launch {
+                                app.notesRepository.restoreNote(id)
+                                trashNoteSelectedForAction = null
+                                Toast.makeText(context, "Nota restaurada!", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    ) {
+                        Text("Restaurar")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { trashNoteSelectedForAction = null }) { Text("Voltar") }
+            }
+        )
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                modifier = Modifier.width(320.dp),
+                drawerContainerColor = MaterialTheme.colorScheme.surface
+            ) {
+                // Header Drawer sem X, com Logo Oficial, AnoteVocê (Você em verde) e Lupa/Engrenagem/Lixeira no topo
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_launcher),
+                            contentDescription = "Logo AnoteVocê",
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Anote",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Você",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = GreenBrand
+                                )
+                            }
+                            Text(
+                                text = "Seu espaço, do seu jeito.",
+                                fontSize = 10.sp,
+                                color = LightMuted
+                            )
+                        }
+                    }
+
+                    // Ações no cabeçalho: Lupa, Engrenagem, Lixeira (tamanho aumentado mantendo o encaixe)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                if (isDrawerSearchVisible) {
+                                    drawerFolderQuery = ""
+                                }
+                                isDrawerSearchVisible = !isDrawerSearchVisible
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = "Pesquisar pasta", tint = LightMuted, modifier = Modifier.size(23.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                scope.launch { drawerState.close() }
+                                activeView = "settings"
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(Icons.Default.Settings, contentDescription = "Configurações", tint = LightMuted, modifier = Modifier.size(23.dp))
+                        }
+                        IconButton(
+                            onClick = {
+                                scope.launch { drawerState.close() }
+                                activeView = "trash"
+                                activeFolderId = null
+                            },
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = "Apagados", tint = LightMuted, modifier = Modifier.size(23.dp))
+                        }
+                    }
+                }
+
+                // Campo expansível para buscar pastas (aparece ao tocar na lupa)
+                if (isDrawerSearchVisible) {
+                    OutlinedTextField(
+                        value = drawerFolderQuery,
+                        onValueChange = { drawerFolderQuery = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        placeholder = { Text("Pesquisar pasta...", fontSize = 12.sp) },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = LightMuted)
+                        },
+                        trailingIcon = {
+                            if (drawerFolderQuery.isNotEmpty()) {
+                                IconButton(onClick = { drawerFolderQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Limpar", modifier = Modifier.size(14.dp))
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp)
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(top = 4.dp))
+
+                // Lista de Navegação
+                LazyColumn(
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                ) {
+                    item {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        NavigationDrawerItem(
+                            icon = { Icon(Icons.AutoMirrored.Filled.Notes, contentDescription = null) },
+                            label = { Text("Todas no meu phone") },
+                            badge = {
+                                Text(
+                                    text = "${allActiveNotes.size}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = LightMuted
+                                )
+                            },
+                            selected = activeView == "all" && activeFolderId == null,
+                            onClick = {
+                                activeView = "all"
+                                activeFolderId = null
+                                scope.launch { drawerState.close() }
+                            }
+                        )
+                    }
+                    item {
+                        NavigationDrawerItem(
+                            icon = { Icon(Icons.Default.PushPin, contentDescription = null) },
+                            label = { Text("Fixadas") },
+                            badge = {
+                                if (pinnedNotes.isNotEmpty()) {
+                                    Text(
+                                        text = "${pinnedNotes.size}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = LightMuted
+                                    )
+                                }
+                            },
+                            selected = activeView == "pinned",
+                            onClick = {
+                                activeView = "pinned"
+                                activeFolderId = null
+                                scope.launch { drawerState.close() }
+                            }
+                        )
+                    }
+
+
+                    item {
+                        Text(
+                            "MINHAS PASTAS (${visibleFolders.size})",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = LightMuted,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                    items(visibleFolders, key = { it.id }) { folder ->
+                        var showFolderMenu by remember { mutableStateOf(false) }
+                        NavigationDrawerItem(
+                            icon = { Icon(Icons.Outlined.Folder, contentDescription = null) },
+                            label = { Text(folder.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            selected = activeFolderId == folder.id,
+                            onClick = {
+                                activeFolderId = folder.id
+                                activeView = "folder:${folder.id}"
+                                scope.launch { drawerState.close() }
+                            },
+                            badge = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = "${folderNoteCounts[folder.id] ?: 0}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = LightMuted
+                                    )
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Box {
+                                        IconButton(
+                                            onClick = { showFolderMenu = true },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.MoreVert,
+                                                contentDescription = "Opções da pasta",
+                                                modifier = Modifier.size(16.dp),
+                                                tint = LightMuted
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = showFolderMenu,
+                                            onDismissRequest = { showFolderMenu = false }
+                                        ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Renomear pasta") },
+                                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                            onClick = {
+                                                showFolderMenu = false
+                                                folderToRename = folder
+                                                renameFolderName = folder.name
+                                                showRenameFolderDialog = true
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Excluir pasta", color = MaterialTheme.colorScheme.error) },
+                                            leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp)) },
+                                            onClick = {
+                                                showFolderMenu = false
+                                                folderToDelete = folder
+                                                showDeleteFolderDialog = true
+                                            }
+                                        )
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    }
+                }
+
+                // Rodapé fixo com Conhecer AnoteVocê Pro e Nova Nota
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable {
+                                activeView = "pro"
+                                scope.launch { drawerState.close() }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ProGold, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "Conhecer AnoteVocê Pro",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            onClick = { showNewFolderDialog = true },
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color.Transparent
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .background(DarkBrand)
+                                        .border(1.5.dp, GreenBrand, CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Default.Add,
+                                        contentDescription = "Criar pasta",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("${folders.size} pastas", fontSize = 12.sp, color = LightMuted)
+                            }
+                        }
+
+                        Button(
+                            onClick = {
+                                targetFolderForNewNote = activeFolderId
+                                isCreatingNewNote = true
+                                scope.launch { drawerState.close() }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DarkBrand,
+                                contentColor = GreenBrand
+                            ),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Nova nota", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+    ) {
+        Scaffold(
+            topBar = {
+                if (isSelectionMode) {
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = "${selectedNoteIds.size} selecionada${if (selectedNoteIds.size > 1) "s" else ""}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp
+                            )
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = { selectedNoteIds.clear() }) {
+                                Icon(Icons.Default.Close, contentDescription = "Cancelar seleção")
+                            }
+                        },
+                        actions = {
+                            // Selecionar tudo / Desmarcar tudo
+                            IconButton(
+                                onClick = {
+                                    if (selectedNoteIds.size == filteredNotes.size) {
+                                        selectedNoteIds.clear()
+                                    } else {
+                                        selectedNoteIds.clear()
+                                        selectedNoteIds.addAll(filteredNotes.map { it.id })
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    if (selectedNoteIds.size == filteredNotes.size) Icons.Default.Deselect else Icons.Default.SelectAll,
+                                    contentDescription = "Selecionar tudo"
+                                )
+                            }
+
+                            // Botão Lixeira
+                            IconButton(
+                                onClick = { showBatchDeleteConfirmDialog = true },
+                                enabled = selectedNoteIds.isNotEmpty()
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "Excluir selecionadas",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    )
+                } else {
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = when {
+                                    activeView == "pinned" -> "Fixadas"
+                                    activeView == "trash" -> "Apagados"
+                                    activeFolderId != null -> folders.find { it.id == activeFolderId }?.name ?: "Pasta"
+                                    else -> "Todas no meu phone"
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp
+                            )
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Default.Menu, contentDescription = "Menu")
+                            }
+                        },
+                        actions = {
+                            if (activeView == "trash" && (notes.isNotEmpty() || deletedFolders.isNotEmpty())) {
+                                IconButton(onClick = { showClearTrashDialog = true }) {
+                                    Icon(Icons.Default.DeleteSweep, contentDescription = "Esvaziar lixeira", tint = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                            IconButton(onClick = {
+                                if (isSearchOpen) {
+                                    searchQuery = ""
+                                }
+                                isSearchOpen = !isSearchOpen
+                            }) {
+                                Icon(Icons.Default.Search, contentDescription = "Pesquisar")
+                            }
+                            IconButton(onClick = { activeView = "settings" }) {
+                                Icon(Icons.Default.Settings, contentDescription = "Configurações")
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background
+                        )
+                    )
+                }
+            },
+            floatingActionButton = {
+                if (activeView != "trash") {
+                    FloatingActionButton(
+                        onClick = {
+                            targetFolderForNewNote = activeFolderId
+                            isCreatingNewNote = true
+                        },
+                        containerColor = DarkBrand,
+                        contentColor = GreenBrand,
+                        shape = RoundedCornerShape(18.dp)
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = "Criar nota")
+                    }
+                }
+            }
+        ) { paddingValues ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(paddingValues)
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                // Barra de busca expansível na tela principal
+                if (isSearchOpen) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        placeholder = { Text("Buscar nas suas notas...") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Limpar")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                }
+
+                // Seção de Pastas Apagadas (quando na lixeira)
+                if (activeView == "trash" && deletedFolders.isNotEmpty()) {
+                    Text(
+                        "PASTAS NA LIXEIRA (${deletedFolders.size})",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                    deletedFolders.forEach { df ->
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 3.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Icon(Icons.Outlined.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(df.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch {
+                                                app.notesRepository.restoreFolderWithConflictCheck(df.id)
+                                                Toast.makeText(context, "Pasta restaurada!", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
+                                    ) {
+                                        Text("Restaurar")
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            scope.launch {
+                                                app.notesRepository.deleteFolderPermanently(df.id)
+                                                Toast.makeText(context, "Pasta excluída definitivamente", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Default.DeleteForever, contentDescription = "Excluir pasta definitivamente", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                // Seletor de Modo de Visualização (3 Modos: Lista Normal, Lista Compacta, Grade)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val countLabel = if (activeView == "trash" && deletedFolders.isNotEmpty()) {
+                        "${deletedFolders.size} ${if (deletedFolders.size == 1) "pasta" else "pastas"} · ${filteredNotes.size} ${if (filteredNotes.size == 1) "nota" else "notas"}"
+                    } else {
+                        "${filteredNotes.size} ${if (filteredNotes.size == 1) "nota" else "notas"}"
+                    }
+                    Text(
+                        text = countLabel,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row {
+                        IconButton(onClick = { scope.launch { app.userPreferencesRepository.setViewMode("list") } }) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ViewList,
+                                contentDescription = "Lista Normal",
+                                tint = if (viewMode == "list") MaterialTheme.colorScheme.primary else LightMuted
+                            )
+                        }
+                        IconButton(onClick = { scope.launch { app.userPreferencesRepository.setViewMode("compact") } }) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.FormatAlignLeft,
+                                contentDescription = "Lista Compacta",
+                                tint = if (viewMode == "compact") MaterialTheme.colorScheme.primary else LightMuted
+                            )
+                        }
+                        IconButton(onClick = { scope.launch { app.userPreferencesRepository.setViewMode("grid") } }) {
+                            Icon(
+                                Icons.Default.GridView,
+                                contentDescription = "Grade",
+                                tint = if (viewMode == "grid") MaterialTheme.colorScheme.primary else LightMuted
+                            )
+                        }
+                    }
+                }
+
+                if (filteredNotes.isEmpty() && (activeView != "trash" || deletedFolders.isEmpty())) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("Nenhuma nota por aqui", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
+                    }
+                } else if (viewMode == "grid") {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 88.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(
+                            items = filteredNotes,
+                            key = { it.id },
+                            contentType = { "grid" }
+                        ) { note ->
+                            val isSelected = selectedNoteIds.contains(note.id)
+                            NoteCard(
+                                note = note,
+                                mode = "grid",
+                                isSelected = isSelected,
+                                isSelectionMode = isSelectionMode,
+                                paperPainter = getPaperPainter(note.paperTone),
+                                onLongClick = {
+                                    if (!isSelectionMode) {
+                                        selectedNoteIds.add(note.id)
+                                    }
+                                },
+                                onClick = {
+                                    if (isSelectionMode) {
+                                        if (isSelected) {
+                                            selectedNoteIds.remove(note.id)
+                                        } else {
+                                            selectedNoteIds.add(note.id)
+                                        }
+                                    } else {
+                                        if (activeView == "trash") {
+                                            trashNoteSelectedForAction = note
+                                        } else {
+                                            editingNoteId = note.id
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 88.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(
+                            items = filteredNotes,
+                            key = { it.id },
+                            contentType = { viewMode }
+                        ) { note ->
+                            val isSelected = selectedNoteIds.contains(note.id)
+                            NoteCard(
+                                note = note,
+                                mode = viewMode,
+                                isSelected = isSelected,
+                                isSelectionMode = isSelectionMode,
+                                onLongClick = {
+                                    if (!isSelectionMode) {
+                                        selectedNoteIds.add(note.id)
+                                    }
+                                },
+                                onClick = {
+                                    if (isSelectionMode) {
+                                        if (isSelected) {
+                                            selectedNoteIds.remove(note.id)
+                                        } else {
+                                            selectedNoteIds.add(note.id)
+                                        }
+                                    } else {
+                                        if (activeView == "trash") {
+                                            trashNoteSelectedForAction = note
+                                        } else {
+                                            editingNoteId = note.id
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+        // Sobreposições de tela (mantêm MainScreen e posição de rolagem vivas em segundo plano)
+        if (editingNoteId != null || isCreatingNewNote) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                EditorScreen(
+                    app = app,
+                    noteId = editingNoteId,
+                    initialFolderId = targetFolderForNewNote ?: activeFolderId,
+                    initialTitle = if (editingNoteId == null) sharedTitle else "",
+                    initialContent = if (editingNoteId == null) sharedContent else "",
+                    onClose = {
+                        editingNoteId = null
+                        isCreatingNewNote = false
+                        targetFolderForNewNote = null
+                        sharedTitle = ""
+                        sharedContent = ""
+                    }
+                )
+            }
+        } else if (activeView == "settings") {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                SettingsScreen(
+                    currentTheme = currentTheme,
+                    onThemeChange = { newTheme ->
+                        scope.launch { app.userPreferencesRepository.setTheme(newTheme) }
+                    },
+                    onOpenTips = { activeView = "tips" },
+                    onOpenPro = { activeView = "pro" },
+                    onOpenBackup = { showBackupDialog = true },
+                    onBack = { activeView = "all" }
+                )
+            }
+        } else if (activeView == "tips") {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                TipsScreen(onBack = { activeView = "settings" })
+            }
+        } else if (activeView == "pro") {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                ProScreen(onBack = { activeView = "all" })
+            }
+        }
+    }
+
+    // Diálogo Escolha de Pasta para Nota Compartilhada de Outro Bloco
+    if (showShareFolderPickerDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                targetFolderForNewNote = null
+                isCreatingNewNote = true
+                showShareFolderPickerDialog = false
+            },
+            title = { Text("Salvar nota compartilhada") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Escolha para onde deseja mover esta nota recebida:", fontSize = 13.sp, color = LightMuted)
+
+                    Surface(
+                        onClick = {
+                            targetFolderForNewNote = null
+                            isCreatingNewNote = true
+                            showShareFolderPickerDialog = false
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.AutoMirrored.Filled.Notes, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("Sem pasta (Todas no meu phone)", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    folders.forEach { f ->
+                        Surface(
+                            onClick = {
+                                targetFolderForNewNote = f.id
+                                isCreatingNewNote = true
+                                showShareFolderPickerDialog = false
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Outlined.Folder, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(f.name, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    TextButton(
+                        onClick = {
+                            showShareFolderPickerDialog = false
+                            showNewFolderDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Criar nova pasta")
+                    }
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    // Diálogo Nova Pasta
+    if (showNewFolderDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewFolderDialog = false },
+            title = { Text("Uma pasta nova") },
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    placeholder = { Text("Nome da pasta") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val res = app.notesRepository.createFolder(newFolderName)
+                            if (res.isSuccess) {
+                                val newId = res.getOrNull()
+                                newFolderName = ""
+                                showNewFolderDialog = false
+                                if (sharedTitle.isNotBlank() || sharedContent.isNotBlank()) {
+                                    targetFolderForNewNote = newId
+                                    isCreatingNewNote = true
+                                }
+                            } else {
+                                Toast.makeText(context, res.exceptionOrNull()?.message ?: "Erro ao criar pasta", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                ) { Text("Criar pasta") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    // Diálogo Renomear Pasta
+    if (showRenameFolderDialog && folderToRename != null) {
+        AlertDialog(
+            onDismissRequest = { showRenameFolderDialog = false },
+            title = { Text("Renomear pasta") },
+            text = {
+                OutlinedTextField(
+                    value = renameFolderName,
+                    onValueChange = { renameFolderName = it },
+                    placeholder = { Text("Nome da pasta") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val res = app.notesRepository.renameFolder(folderToRename!!.id, renameFolderName)
+                            if (res.isSuccess) {
+                                showRenameFolderDialog = false
+                                folderToRename = null
+                            } else {
+                                Toast.makeText(context, res.exceptionOrNull()?.message ?: "Erro ao renomear pasta", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                ) { Text("Salvar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameFolderDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    // Diálogo Excluir Pasta
+    if (showDeleteFolderDialog && folderToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteFolderDialog = false },
+            title = { Text("Excluir pasta") },
+            text = {
+                Text("Deseja excluir a pasta \"${folderToDelete!!.name}\"? Escolha o que fazer com as notas contidas nela.")
+            },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                app.notesRepository.deleteFolderOnly(folderToDelete!!.id)
+                                if (activeFolderId == folderToDelete?.id) {
+                                    activeFolderId = null
+                                    activeView = "all"
+                                }
+                                showDeleteFolderDialog = false
+                                folderToDelete = null
+                            }
+                        }
+                    ) {
+                        Text("Excluir só a pasta (manter notas)")
+                    }
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        onClick = {
+                            scope.launch {
+                                app.notesRepository.deleteFolderAndContent(folderToDelete!!.id)
+                                if (activeFolderId == folderToDelete?.id) {
+                                    activeFolderId = null
+                                    activeView = "all"
+                                }
+                                showDeleteFolderDialog = false
+                                folderToDelete = null
+                            }
+                        }
+                    ) {
+                        Text("Excluir pasta e todas as notas")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteFolderDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun NoteCard(
+    note: Note,
+    mode: String,
+    isSelected: Boolean = false,
+    isSelectionMode: Boolean = false,
+    paperPainter: Painter? = null,
+    onLongClick: () -> Unit = {},
+    onClick: () -> Unit
+) {
+    val isGrid = mode == "grid"
+    val cardShape = remember(isGrid) { RoundedCornerShape(if (isGrid) 10.dp else 14.dp) }
+    val cardBorder = if (isSelected) {
+        BorderStroke(2.5.dp, GreenBrand)
+    } else if (isGrid) {
+        BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+    } else {
+        null
+    }
+
+    // Cores e recursos do papel de parede da nota
+    val isDarkPaper = note.paperTone == PaperTone.ELEGANCE_NOIR || note.paperTone == PaperTone.TECH_DARK
+
+    val solidColor: Color? = when (note.paperTone) {
+        PaperTone.ELEGANCE_NOIR -> Color(0xFF1B1E1C)
+        PaperTone.MINIMALIST_PRO -> Color(0xFFFAF8F2)
+        PaperTone.TROPICAL_VIBES -> Color(0xFFE8F4EC)
+        PaperTone.TECH_DARK -> Color(0xFF121417)
+        PaperTone.ARCTIC_FRESH -> Color(0xFFEBF3FA)
+        else -> null
+    }
+
+    // Cor do card: se for grade, usa o tom do papel (ou transparente se tiver imagem); se for lista, usa a superfície padrão
+    val cardBackground = if (isSelected) {
+        GreenBrand.copy(alpha = 0.18f)
+    } else if (isGrid) {
+        solidColor ?: Color.Transparent
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+
+    // Ajuste fino da cor do texto na grade para manter legibilidade sobre papéis escuros/claros
+    val titleTextColor = if (isGrid) {
+        if (isDarkPaper) Color(0xFFF5F3EF) else Color(0xFF1F211D)
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    val snippetTextColor = if (isGrid) {
+        if (isDarkPaper) Color(0xFFCCCCCC) else Color(0xFF555750)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val accentBarColor = if (isSelected) GreenBrand else note.paperTone.accentColor
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (isGrid) Modifier.aspectRatio(0.86f) else Modifier)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            ),
+        shape = cardShape,
+        border = cardBorder,
+        colors = CardDefaults.cardColors(containerColor = cardBackground)
+    ) {
+        Box(
+            modifier = if (isGrid) {
+                Modifier.fillMaxSize()
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .drawBehind {
+                        drawRect(
+                            color = accentBarColor,
+                            size = Size(4.dp.toPx(), size.height)
+                        )
+                    }
+            }
+        ) {
+            // Se for na grade e for papel com imagem, renderiza estampa de fundo via painter compartilhado
+            if (isGrid && paperPainter != null) {
+                Image(
+                    painter = paperPainter,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                // Película bem sutil para manter o texto 100% nítido
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.White.copy(alpha = 0.12f))
+                )
+            }
+
+            // Realce quando selecionado
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(GreenBrand.copy(alpha = 0.20f))
+                )
+            }
+
+            // Bordinha vertical colorida na grade
+            if (isGrid) {
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .fillMaxHeight()
+                        .background(accentBarColor)
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = if (isGrid) 11.dp else 16.dp,
+                        end = if (mode == "compact" || isGrid) 9.dp else 14.dp,
+                        top = if (mode == "compact" || isGrid) 9.dp else 14.dp,
+                        bottom = if (mode == "compact" || isGrid) 9.dp else 14.dp
+                    )
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Text(
+                        text = note.displayTitle,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = when {
+                            isGrid -> 12.5.sp
+                            mode == "compact" -> 13.sp
+                            else -> 15.sp
+                        },
+                        lineHeight = if (isGrid) 15.5.sp else 18.sp,
+                        maxLines = if (isGrid) 2 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = titleTextColor,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (note.isPinned) {
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                Icons.Default.PushPin,
+                                contentDescription = "Fixada",
+                                modifier = Modifier.size(13.dp),
+                                tint = if (isGrid && isDarkPaper) Color.White else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (isSelectionMode) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Icon(
+                                if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                                contentDescription = if (isSelected) "Selecionada" else "Não selecionada",
+                                modifier = Modifier.size(17.dp),
+                                tint = if (isSelected) GreenBrand else LightMuted
+                            )
+                        }
+                    }
+                }
+
+                if (mode != "compact") {
+                    Spacer(modifier = Modifier.height(if (isGrid) 5.dp else 6.dp))
+                    Text(
+                        text = note.displaySnippet,
+                        fontSize = if (isGrid) 11.sp else 12.sp,
+                        lineHeight = if (isGrid) 14.sp else 16.sp,
+                        color = snippetTextColor,
+                        maxLines = if (isGrid) 5 else 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    currentTheme: String,
+    onThemeChange: (String) -> Unit,
+    onOpenTips: () -> Unit,
+    onOpenPro: () -> Unit,
+    onOpenBackup: () -> Unit,
+    onBack: () -> Unit
+) {
+    BackHandler { onBack() }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Configurações", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Voltar")
+                    }
+                }
+            )
+        }
+    ) { paddingValues ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(paddingValues)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Card de Aparência (Dia / Noite)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.WbSunny, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text("Aparência", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text("Escolha a atmosfera do seu espaço.", fontSize = 12.sp, color = LightMuted)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { onThemeChange("day") },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (currentTheme == "day") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (currentTheme == "day") Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        ) {
+                            Text("☀️ Modo Dia", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = { onThemeChange("night") },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (currentTheme == "night") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (currentTheme == "night") Color.White else MaterialTheme.colorScheme.onSurface
+                            )
+                        ) {
+                            Text("🌙 Modo Noite", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            // Card Dicas e Orientações
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable { onOpenTips() },
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("Dicas e Orientações", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text("Atalhos para aproveitar melhor seu caderno.", fontSize = 12.sp, color = LightMuted)
+                        }
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = LightMuted)
+                }
+            }
+
+            // Card Dados e Proteção (Backup) - abre instantaneamente o diálogo
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable { onOpenBackup() },
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Security, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("Dados e Proteção", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text("Crie ou restaure seu backup local .avb.", fontSize = 12.sp, color = LightMuted)
+                        }
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = LightMuted)
+                }
+            }
+
+            // Card Conhecer AnoteVocê Pro
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable { onOpenPro() },
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Row(
+                    modifier = Modifier.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ProGold)
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text("Conhecer AnoteVocê Pro", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                            Text("Uma visão do que está por vir.", fontSize = 12.sp, color = LightMuted)
+                        }
+                    }
+                    Icon(Icons.Default.ChevronRight, contentDescription = null, tint = LightMuted)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TipsScreen(onBack: () -> Unit) {
+    BackHandler { onBack() }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Dicas e Orientações", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Voltar")
+                    }
+                }
+            )
+        }
+    ) { paddingValues ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(paddingValues)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("GUIA RÁPIDO", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = LightMuted)
+            Text("Pequenos gestos, boas ideias.", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text("Algumas maneiras de aproveitar ao máximo seu caderno.", fontSize = 13.sp, color = LightMuted)
+            Spacer(modifier = Modifier.height(6.dp))
+
+            val tips = listOf(
+                Pair("Capturar", "Toque no lápis flutuante para começar uma nova nota. O título é opcional."),
+                Pair("Encontrar", "Busque qualquer trecho de palavra — até no meio dela — na lupa da tela inicial ou use a lupa no topo da barra lateral para localizar pastas."),
+                Pair("Organizar Pastas", "Suas pastas na barra lateral são organizadas automaticamente em ordem alfabética (A–Z) e exibem a contagem de notas de cada uma. Você também pode fixar notas importantes no topo."),
+                Pair("Listas e Checklists", "No checklist, o cursor permanece na linha e só avança com Enter quando houver texto. Ao concluir um item, ele desce automaticamente para o fim da lista."),
+                Pair("Mover", "Mova notas entre pastas com rapidez pelo editor ou ao receber notas compartilhadas de outros aplicativos."),
+                Pair("Cuidar", "A pasta Apagados guarda o que você excluiu até você decidir restaurar ou remover definitivamente."),
+                Pair("Proteger", "Em Configurações, acesse Dados e Proteção para criar ou restaurar um backup local .avb com total privacidade.")
+            )
+
+            tips.forEach { (title, desc) ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(desc, fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurface, lineHeight = 18.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ProScreen(onBack: () -> Unit) {
+    BackHandler { onBack() }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Conhecer AnoteVocê Pro", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Voltar")
+                    }
+                }
+            )
+        }
+    ) { paddingValues ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(paddingValues)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = DarkBrand)
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text("FEITO PARA QUEM AMA ANOTAR", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ProGold)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Mais espaço para suas ideias.", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("O Pro está sendo pensado com o mesmo cuidado: sem assinaturas e sem surpresas.", fontSize = 12.sp, color = Color(0xFFD2D0C8))
+                }
+            }
+
+            Text("UM FUTURO COM MAIS POSSIBILIDADES", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = LightMuted)
+
+            val features = listOf(
+                Pair("Ferramentas criativas", "Desenhos e marcações para deixar suas notas mais expressivas."),
+                Pair("Organização avançada", "Subpastas, etiquetas, filtros e consultas salvas para coleções maiores."),
+                Pair("Suas nuvens, suas escolhas", "Opções de backup e sincronização conectadas às contas que você escolher.")
+            )
+
+            features.forEach { (title, desc) ->
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = GreenBrand, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(title, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                        Text(desc, fontSize = 12.sp, color = LightMuted)
+                    }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Text(
+                    text = "O modelo planejado é uma compra única, vitalícia — sem mensalidade ou anuidade. Quem escolher o Pro terá acesso aos recursos e às futuras versões principais sem novas cobranças. Esta página é apenas informativa; não há cobrança ativa na versão 1.0.",
+                    fontSize = 11.5.sp,
+                    color = LightMuted,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+
+            Text("O QUE VOCÊ JÁ TEM NO ANOTEVOCÊ FREE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = LightMuted)
+            Text("• Notas ilimitadas", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("• Sem limite de pastas", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("• Seu caderno funciona 100% offline", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("• Sem cadastro e sem anúncios", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("• Backup e restauração local a qualquer momento", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
+    }
+}
