@@ -56,7 +56,13 @@ object BackupManager {
     const val PRODUCT_NAME = "AnoteVocê"
     const val FORMAT_ID = "ANOTEVOCE_AVB"
     const val FORMAT_VERSION = 2
-    const val DATA_SCHEMA_VERSION = 4
+
+    /**
+     * Versão própria do contrato lógico de dados exportados no .avb (pastas, notas e preferências).
+     * É propositalmente desacoplada da versão interna do banco Room (AppDatabase version = 4),
+     * pois tabelas locais como `draft_checkpoint` e índices SQLite não fazem parte do backup.
+     */
+    const val DATA_SCHEMA_VERSION = 1
     const val MIN_APP_VERSION = 1
     const val CURRENT_APP_VERSION = 1
     const val FILE_EXTENSION = ".avb"
@@ -67,7 +73,7 @@ object BackupManager {
     private const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
     const val INTEGRITY_ALGORITHM = "SHA-256"
 
-    const val ITERATIONS = 120_000
+    const val ITERATIONS = 210_000
     const val MIN_ACCEPTED_ITERATIONS = 100_000
     const val MAX_ACCEPTED_ITERATIONS = 1_000_000
     const val KEY_LENGTH_BITS = 256

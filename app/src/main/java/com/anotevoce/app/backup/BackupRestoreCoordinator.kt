@@ -9,6 +9,7 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import com.anotevoce.app.data.preferences.AppPreferencesSnapshot
+import com.anotevoce.app.data.preferences.PreRestoreDraftRecord
 import com.anotevoce.app.data.preferences.UserPreferencesRepository
 import com.anotevoce.app.domain.repository.NotesRepository
 import kotlinx.coroutines.CancellationException
@@ -48,6 +49,7 @@ sealed class SafeRestoreResult {
 
 interface RoomBackupPort {
     suspend fun captureDatabaseSnapshot(prefs: AppPreferencesSnapshot): BackupSnapshot
+    suspend fun capturePreRestoreDraftRecords(existingRecords: List<PreRestoreDraftRecord>): List<PreRestoreDraftRecord>
     suspend fun replaceDatabaseWithBackup(snapshot: BackupSnapshot): Result<Unit>
     suspend fun verifyDatabaseMatches(expected: BackupSnapshot): Boolean
     suspend fun getPendingDraftCheckpointCount(): Int
@@ -55,12 +57,24 @@ interface RoomBackupPort {
 
 interface PreferencesBackupPort {
     suspend fun readPreferencesSnapshot(): AppPreferencesSnapshot
+    suspend fun readPreRestoreDraftRecords(): List<PreRestoreDraftRecord>
     suspend fun applyPreferencesSnapshot(snapshot: AppPreferencesSnapshot)
+    suspend fun applyPreferencesAndPreRestoreContext(
+        snapshot: AppPreferencesSnapshot,
+        preRestoreRecords: List<PreRestoreDraftRecord>
+    )
     suspend fun verifyPreferencesMatch(expected: AppPreferencesSnapshot): Boolean
+    suspend fun verifyPreferencesAndPreRestoreContext(
+        expectedPrefs: AppPreferencesSnapshot,
+        expectedRecords: List<PreRestoreDraftRecord>
+    ): Boolean
 }
 
 interface PreventiveBackupStore {
+    fun hasPendingInterruptedRestoreSync(): Boolean
     suspend fun saveAndVerifyPreventiveBackup(avbPayload: String, expected: BackupSnapshot): Result<Unit>
+    suspend fun savePreventivePreRestoreContext(records: List<PreRestoreDraftRecord>)
+    suspend fun readPreventivePreRestoreContext(): List<PreRestoreDraftRecord>
     suspend fun markRestoreInProgress()
     suspend fun clearRestoreInProgressAndCleanup()
     suspend fun readPreventiveBackupPayload(): String?
@@ -72,6 +86,12 @@ class RepositoryRoomBackupPort(
 ) : RoomBackupPort {
     override suspend fun captureDatabaseSnapshot(prefs: AppPreferencesSnapshot): BackupSnapshot {
         return notesRepository.captureCurrentDatabaseSnapshot(prefs)
+    }
+
+    override suspend fun capturePreRestoreDraftRecords(
+        existingRecords: List<PreRestoreDraftRecord>
+    ): List<PreRestoreDraftRecord> {
+        return notesRepository.capturePreRestoreDraftRecords(existingRecords)
     }
 
     override suspend fun replaceDatabaseWithBackup(snapshot: BackupSnapshot): Result<Unit> {
@@ -94,12 +114,31 @@ class DataStorePreferencesBackupPort(
         return preferencesRepository.readPreferencesSnapshot()
     }
 
+    override suspend fun readPreRestoreDraftRecords(): List<PreRestoreDraftRecord> {
+        return preferencesRepository.readPreRestoreDraftRecords()
+    }
+
     override suspend fun applyPreferencesSnapshot(snapshot: AppPreferencesSnapshot) {
         preferencesRepository.applyPreferencesSnapshot(snapshot)
     }
 
+    override suspend fun applyPreferencesAndPreRestoreContext(
+        snapshot: AppPreferencesSnapshot,
+        preRestoreRecords: List<PreRestoreDraftRecord>
+    ) {
+        preferencesRepository.applyPreferencesAndPreRestoreContext(snapshot, preRestoreRecords)
+    }
+
     override suspend fun verifyPreferencesMatch(expected: AppPreferencesSnapshot): Boolean {
         return preferencesRepository.readPreferencesSnapshot() == expected
+    }
+
+    override suspend fun verifyPreferencesAndPreRestoreContext(
+        expectedPrefs: AppPreferencesSnapshot,
+        expectedRecords: List<PreRestoreDraftRecord>
+    ): Boolean {
+        return preferencesRepository.readPreferencesSnapshot() == expectedPrefs &&
+            preferencesRepository.readPreRestoreDraftRecords() == expectedRecords
     }
 }
 
@@ -108,7 +147,12 @@ class FilePreventiveBackupStore(
 ) : PreventiveBackupStore {
     private val stagingDir = File(context.filesDir, "backup_staging")
     private val preventiveFile = File(stagingDir, "preventive_restore_backup.avb")
+    private val preventiveContextFile = File(stagingDir, "preventive_restore_context.json")
     private val inProgressFlagFile = File(stagingDir, "restore_in_progress.flag")
+
+    override fun hasPendingInterruptedRestoreSync(): Boolean {
+        return inProgressFlagFile.exists()
+    }
 
     override suspend fun saveAndVerifyPreventiveBackup(
         avbPayload: String,
@@ -138,8 +182,23 @@ class FilePreventiveBackupStore(
         }
     }
 
+    override suspend fun savePreventivePreRestoreContext(records: List<PreRestoreDraftRecord>) {
+        val encoded = UserPreferencesRepository.encodePreRestoreRecords(records)
+        writeAtomically(preventiveContextFile, encoded)
+    }
+
+    override suspend fun readPreventivePreRestoreContext(): List<PreRestoreDraftRecord> {
+        if (!preventiveContextFile.exists()) return emptyList()
+        return UserPreferencesRepository.decodePreRestoreRecords(
+            preventiveContextFile.readText(StandardCharsets.UTF_8)
+        )
+    }
+
     override suspend fun markRestoreInProgress() {
         writeAtomically(inProgressFlagFile, System.currentTimeMillis().toString())
+        if (!inProgressFlagFile.exists()) {
+            throw IllegalStateException("Não foi possível confirmar o marcador de restauração em andamento.")
+        }
     }
 
     override suspend fun clearRestoreInProgressAndCleanup() {
@@ -148,6 +207,9 @@ class FilePreventiveBackupStore(
         }
         if (preventiveFile.exists()) {
             preventiveFile.delete()
+        }
+        if (preventiveContextFile.exists()) {
+            preventiveContextFile.delete()
         }
     }
 
@@ -201,10 +263,15 @@ class BackupRestoreCoordinator(
         preventiveStore = FilePreventiveBackupStore(context)
     )
 
+    fun hasPendingInterruptedRestoreSync(): Boolean = preventiveStore.hasPendingInterruptedRestoreSync()
+
     suspend fun getPendingDraftCount(): Int = roomPort.getPendingDraftCheckpointCount()
 
     suspend fun recoverInterruptedRestoreIfNeeded(): Boolean = restoreMutex.withLock {
-        if (!preventiveStore.isRestoreInProgress()) return@withLock false
+        if (!preventiveStore.isRestoreInProgress()) {
+            runCatching { preventiveStore.clearRestoreInProgressAndCleanup() }
+            return@withLock false
+        }
         val preventivePayload = preventiveStore.readPreventiveBackupPayload() ?: return@withLock false
         return@withLock try {
             val previousSnapshot = BackupManager.validateAndDecodeAvb(preventivePayload)
@@ -214,10 +281,11 @@ class BackupRestoreCoordinator(
                 defaultPaper = previousSnapshot.defaultPaper,
                 fontSize = previousSnapshot.fontSize
             )
+            val previousRestoreRecords = preventiveStore.readPreventivePreRestoreContext()
             roomPort.replaceDatabaseWithBackup(previousSnapshot).getOrThrow()
-            preferencesPort.applyPreferencesSnapshot(previousPrefs)
+            preferencesPort.applyPreferencesAndPreRestoreContext(previousPrefs, previousRestoreRecords)
             val dbOk = roomPort.verifyDatabaseMatches(previousSnapshot)
-            val prefsOk = preferencesPort.verifyPreferencesMatch(previousPrefs)
+            val prefsOk = preferencesPort.verifyPreferencesAndPreRestoreContext(previousPrefs, previousRestoreRecords)
             if (dbOk && prefsOk) {
                 preventiveStore.clearRestoreInProgressAndCleanup()
                 true
@@ -248,14 +316,19 @@ class BackupRestoreCoordinator(
                 )
             }
 
-            // Passo 2: capturar estado atual e gravar + validar backup preventivo em disco
+            // Passo 2: capturar estado atual (incluindo proveniência de rascunhos locais) e validar backup preventivo em disco
             val previousPrefs: AppPreferencesSnapshot
+            val previousRestoreRecords: List<PreRestoreDraftRecord>
+            val mergedPostRestoreRecords: List<PreRestoreDraftRecord>
             val previousSnapshot: BackupSnapshot
             try {
                 previousPrefs = preferencesPort.readPreferencesSnapshot()
+                previousRestoreRecords = preferencesPort.readPreRestoreDraftRecords()
+                mergedPostRestoreRecords = roomPort.capturePreRestoreDraftRecords(previousRestoreRecords)
                 previousSnapshot = roomPort.captureDatabaseSnapshot(previousPrefs)
                 val preventivePayload = BackupManager.exportUnencryptedAvb(previousSnapshot)
                 preventiveStore.saveAndVerifyPreventiveBackup(preventivePayload, previousSnapshot).getOrThrow()
+                preventiveStore.savePreventivePreRestoreContext(previousRestoreRecords)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -300,7 +373,7 @@ class BackupRestoreCoordinator(
                     runCatching { preventiveStore.clearRestoreInProgressAndCleanup() }
                     true
                 } else {
-                    attemptRollback(previousSnapshot, previousPrefs)
+                    attemptRollback(previousSnapshot, previousPrefs, previousRestoreRecords)
                 }
                 return@withLock SafeRestoreResult.Failure(
                     stage = RestoreStage.DATABASE_REPLACE,
@@ -315,7 +388,7 @@ class BackupRestoreCoordinator(
                 )
             }
 
-            // Passo 5: atualizar preferências atomicamente e validar consistência final Room + DataStore
+            // Passo 5: atualizar preferências + proveniência de rascunhos atomicamente e validar consistência final Room + DataStore
             val targetPrefs = AppPreferencesSnapshot(
                 theme = targetSnapshot.theme,
                 viewMode = targetSnapshot.viewMode,
@@ -325,17 +398,17 @@ class BackupRestoreCoordinator(
 
             var failureStage = RestoreStage.PREFERENCES_UPDATE
             try {
-                preferencesPort.applyPreferencesSnapshot(targetPrefs)
+                preferencesPort.applyPreferencesAndPreRestoreContext(targetPrefs, mergedPostRestoreRecords)
                 failureStage = RestoreStage.POST_RESTORE_VERIFICATION
                 val dbVerified = roomPort.verifyDatabaseMatches(targetSnapshot)
-                val prefsVerified = preferencesPort.verifyPreferencesMatch(targetPrefs)
+                val prefsVerified = preferencesPort.verifyPreferencesAndPreRestoreContext(targetPrefs, mergedPostRestoreRecords)
                 if (!dbVerified || !prefsVerified) {
                     throw IllegalStateException("Inconsistência detectada na verificação pós-restauração.")
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val rollbackOk = attemptRollback(previousSnapshot, previousPrefs)
+                val rollbackOk = attemptRollback(previousSnapshot, previousPrefs, previousRestoreRecords)
                 return@withLock SafeRestoreResult.Failure(
                     stage = failureStage,
                     userMessage = if (rollbackOk) {
@@ -362,7 +435,8 @@ class BackupRestoreCoordinator(
 
     private suspend fun attemptRollback(
         fallbackSnapshot: BackupSnapshot,
-        fallbackPrefs: AppPreferencesSnapshot
+        fallbackPrefs: AppPreferencesSnapshot,
+        fallbackRestoreRecords: List<PreRestoreDraftRecord>
     ): Boolean {
         return try {
             val preventiveSnapshot = preventiveStore.readPreventiveBackupPayload()
@@ -373,14 +447,17 @@ class BackupRestoreCoordinator(
                 viewMode = preventiveSnapshot.viewMode,
                 defaultPaper = preventiveSnapshot.defaultPaper,
                 fontSize = preventiveSnapshot.fontSize
-            ).takeIf { preventiveSnapshot != fallbackSnapshot } ?: fallbackPrefs
+            )
+            val preventiveRestoreRecords = runCatching {
+                preventiveStore.readPreventivePreRestoreContext()
+            }.getOrDefault(fallbackRestoreRecords)
 
             val rollbackDbResult = roomPort.replaceDatabaseWithBackup(preventiveSnapshot)
             if (rollbackDbResult.isFailure) return false
 
-            preferencesPort.applyPreferencesSnapshot(preventivePrefs)
+            preferencesPort.applyPreferencesAndPreRestoreContext(preventivePrefs, preventiveRestoreRecords)
             val dbOk = roomPort.verifyDatabaseMatches(preventiveSnapshot)
-            val prefsOk = preferencesPort.verifyPreferencesMatch(preventivePrefs)
+            val prefsOk = preferencesPort.verifyPreferencesAndPreRestoreContext(preventivePrefs, preventiveRestoreRecords)
             if (dbOk && prefsOk) {
                 runCatching { preventiveStore.clearRestoreInProgressAndCleanup() }
                 true

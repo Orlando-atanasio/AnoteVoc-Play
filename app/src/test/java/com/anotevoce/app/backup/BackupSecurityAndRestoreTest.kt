@@ -12,21 +12,37 @@ import androidx.test.core.app.ApplicationProvider
 import com.anotevoce.app.AnoteVoceApp
 import com.anotevoce.app.data.local.AppDatabase
 import com.anotevoce.app.data.preferences.AppPreferencesSnapshot
+import com.anotevoce.app.data.preferences.PreRestoreDraftRecord
 import com.anotevoce.app.data.preferences.UserPreferencesRepository
 import com.anotevoce.app.domain.model.DraftCheckpoint
+import com.anotevoce.app.domain.model.DraftFolderConflict
+import com.anotevoce.app.domain.model.DraftRecoveryConflict
 import com.anotevoce.app.domain.model.Folder
 import com.anotevoce.app.domain.model.FontSize
 import com.anotevoce.app.domain.model.Note
 import com.anotevoce.app.domain.model.PaperPattern
 import com.anotevoce.app.domain.model.PaperTone
 import com.anotevoce.app.domain.repository.NotesRepository
+import com.anotevoce.app.presentation.editor.CloseFlushResult
+import com.anotevoce.app.presentation.editor.NoteEditorViewModel
+import com.anotevoce.app.presentation.editor.NotesRepositoryPersistenceGateway
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -38,6 +54,16 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
+import java.nio.charset.StandardCharsets
+import java.security.SecureRandom
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+@OptIn(ExperimentalCoroutinesApi::class)
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -58,18 +84,19 @@ class BackupSecurityAndRestoreTest {
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
-        notesRepository = NotesRepository(db)
         preferencesRepository = (context as AnoteVoceApp).userPreferencesRepository
+        notesRepository = NotesRepository(db, preferencesRepository)
         preventiveStore = FilePreventiveBackupStore(context)
         runBlocking {
             preventiveStore.clearRestoreInProgressAndCleanup()
-            preferencesRepository.applyPreferencesSnapshot(
-                AppPreferencesSnapshot(
+            preferencesRepository.applyPreferencesAndPreRestoreContext(
+                snapshot = AppPreferencesSnapshot(
                     theme = "day",
                     viewMode = "list",
                     defaultPaper = PaperTone.MINIMALIST_PRO.id,
                     fontSize = FontSize.NORMAL.id
-                )
+                ),
+                preRestoreRecords = emptyList()
             )
         }
         coordinator = BackupRestoreCoordinator(context, notesRepository, preferencesRepository)
@@ -420,9 +447,12 @@ class BackupSecurityAndRestoreTest {
     fun scenario12_preventiveBackupFailure_abortsBeforeAnyDatabaseOrPrefsChange() = runBlocking {
         val local = seedLocalState()
         val failingPreventiveStore = object : PreventiveBackupStore {
+            override fun hasPendingInterruptedRestoreSync(): Boolean = false
             override suspend fun saveAndVerifyPreventiveBackup(avbPayload: String, expected: BackupSnapshot): Result<Unit> {
                 return Result.failure(IllegalStateException("Disco cheio durante backup preventivo"))
             }
+            override suspend fun savePreventivePreRestoreContext(records: List<PreRestoreDraftRecord>) {}
+            override suspend fun readPreventivePreRestoreContext(): List<PreRestoreDraftRecord> = emptyList()
             override suspend fun markRestoreInProgress() {}
             override suspend fun clearRestoreInProgressAndCleanup() {}
             override suspend fun readPreventiveBackupPayload(): String? = null
@@ -479,12 +509,15 @@ class BackupSecurityAndRestoreTest {
         val realPrefsPort = DataStorePreferencesBackupPort(preferencesRepository)
         var failNextApply = true
         val flakyPrefsPort = object : PreferencesBackupPort by realPrefsPort {
-            override suspend fun applyPreferencesSnapshot(snapshot: AppPreferencesSnapshot) {
+            override suspend fun applyPreferencesAndPreRestoreContext(
+                snapshot: AppPreferencesSnapshot,
+                preRestoreRecords: List<PreRestoreDraftRecord>
+            ) {
                 if (failNextApply) {
                     failNextApply = false
                     throw IllegalStateException("Erro simulado ao gravar DataStore")
                 }
-                realPrefsPort.applyPreferencesSnapshot(snapshot)
+                realPrefsPort.applyPreferencesAndPreRestoreContext(snapshot, preRestoreRecords)
             }
         }
 
@@ -633,5 +666,471 @@ class BackupSecurityAndRestoreTest {
         val clip: ClipData? = shareIntent.clipData
         assertNotNull(clip)
         assertEquals(uri, clip?.getItemAt(0)?.uri)
+    }
+
+    // 19. Correspondência real entre Room v4 (draft_checkpoint) e contrato desacoplado de backup (DATA_SCHEMA_VERSION = 1)
+    @Test
+    fun scenario19_roomVersion4AndBackupSchemaDecoupling_verifiedAgainstOpenDb() = runBlocking {
+        val openDb = db.openHelper.writableDatabase
+        assertEquals(4, openDb.version)
+        val draftTableCursor = openDb.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'draft_checkpoint'"
+        )
+        draftTableCursor.use { assertTrue(it.moveToFirst()) }
+
+        val legacyDraftTableCursor = openDb.query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'note_draft'"
+        )
+        legacyDraftTableCursor.use { assertFalse(it.moveToFirst()) }
+
+        // Backup usa versão própria de contrato de dados (= 1), independente do versionamento interno do Room (= 4)
+        assertEquals(1, BackupManager.DATA_SCHEMA_VERSION)
+        val header = BackupManager.inspectEnvelope(BackupManager.exportUnencryptedAvb(sampleSnapshot()))
+        assertEquals(1, header.schemaVersion)
+        assertEquals(2, header.formatVersion)
+    }
+
+    // 20. Rascunho de nota existente cujo targetNoteId não existe após restauração obriga cópia segura
+    @Test
+    fun scenario20_postRestoreDraft_missingTargetNote_requiresSafeCopyAndBlocksOverwrite() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            seedLocalState()
+            val draft = DraftCheckpoint(
+                draftId = "draft_orphan_target",
+                sessionId = "sess_orphan",
+                targetNoteId = "n_local",
+                isNewNote = false,
+                title = "Edição antes da restauração",
+                content = "Conteúdo importante do rascunho",
+                folderId = "f_local",
+                paperTone = PaperTone.ARCTIC_FRESH,
+                paperPattern = PaperPattern.LINHAS,
+                fontSize = FontSize.NORMAL,
+                isPinned = false,
+                initialFolderId = "f_local",
+                fallbackSourceFolderId = "f_local",
+                initialPaperTone = PaperTone.ARCTIC_FRESH,
+                initialPaperPattern = PaperPattern.LINHAS,
+                initialFontSize = FontSize.NORMAL,
+                baseNoteUpdatedAt = baseTime + 20,
+                noteCreatedAt = baseTime,
+                checkpointRevision = 2L,
+                createdAt = baseTime + 40,
+                updatedAt = baseTime + 50
+            )
+            notesRepository.saveDraftCheckpoint(draft).getOrThrow()
+
+            // Restaura backup que não possui n_local nem f_local
+            val result = coordinator.restoreSafely(BackupManager.exportUnencryptedAvb(sampleSnapshot()), null)
+            assertTrue(result is SafeRestoreResult.Success)
+
+            val item = notesRepository.getRecoverableDraftItem("draft_orphan_target")!!
+            assertTrue(item.isPreRestoreDraft)
+            assertEquals(DraftRecoveryConflict.ORIGINAL_DELETED, item.conflict)
+            assertTrue(item.requiresCopyRecovery)
+            assertEquals(DraftFolderConflict.FOLDER_MISSING, item.folderConflict)
+            assertNull(item.resolvedFolderId)
+
+            val vm = NoteEditorViewModel(NotesRepositoryPersistenceGateway(notesRepository), persistenceScope)
+            val loaded = CompletableDeferred<Note?>()
+            vm.ensureSession(
+                sessionNonce = "nonce-orphan",
+                requestedNoteId = null,
+                initialFolderId = item.resolvedFolderId,
+                initialHasUnsavedContent = true,
+                recoveryDraftId = "draft_orphan_target",
+                recoveryAsCopy = false
+            ) { loaded.complete(it) }
+
+            val restoredDisplay = loaded.await()!!
+            assertNotEquals("n_local", restoredDisplay.id)
+            assertNull(restoredDisplay.folderId)
+
+            val closeResult = CompletableDeferred<CloseFlushResult>()
+            vm.closeSession(
+                sessionNonce = "nonce-orphan",
+                title = restoredDisplay.title,
+                content = restoredDisplay.content,
+                folderId = null,
+                paperTone = restoredDisplay.paperTone,
+                paperPattern = restoredDisplay.paperPattern,
+                fontSize = restoredDisplay.fontSize,
+                isPinned = restoredDisplay.isPinned,
+                createdAt = restoredDisplay.createdAt,
+                isEffectivelyEmpty = false
+            ) { closeResult.complete(it) }
+            assertEquals(CloseFlushResult.Success, closeResult.await())
+
+            val notes = notesRepository.getAllNotesList()
+            assertEquals(2, notes.size)
+            assertNotNull(notes.firstOrNull { it.id == "n_1" })
+            assertNotNull(notes.firstOrNull { it.title == "Edição antes da restauração" })
+        } finally {
+            persistenceScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 21. Mesmo targetNoteId reutilizado por outra anotação após restauração bloqueia sobrescrita
+    @Test
+    fun scenario21_postRestoreDraft_reusedNoteIdDifferentOrigin_blocksOverwriteEvenIfProgrammatic() = runBlocking {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            seedLocalState(noteId = "shared_id_1", noteTitle = "Nota Original", noteContent = "Texto original")
+            notesRepository.saveDraftCheckpoint(
+                DraftCheckpoint(
+                    draftId = "draft_reused_id",
+                    sessionId = "sess_reused",
+                    targetNoteId = "shared_id_1",
+                    isNewNote = false,
+                    title = "Rascunho antigo",
+                    content = "Conteúdo antigo sobre shared_id_1",
+                    folderId = null,
+                    paperTone = PaperTone.MINIMALIST_PRO,
+                    paperPattern = PaperPattern.LINHAS,
+                    fontSize = FontSize.NORMAL,
+                    isPinned = false,
+                    initialFolderId = null,
+                    fallbackSourceFolderId = null,
+                    initialPaperTone = PaperTone.MINIMALIST_PRO,
+                    initialPaperPattern = PaperPattern.LINHAS,
+                    initialFontSize = FontSize.NORMAL,
+                    baseNoteUpdatedAt = baseTime + 20,
+                    noteCreatedAt = baseTime,
+                    checkpointRevision = 3L,
+                    createdAt = baseTime + 30,
+                    updatedAt = baseTime + 40
+                )
+            ).getOrThrow()
+
+            // Backup traz OUTRA anotação distinta (createdAt diferente) com o mesmo id "shared_id_1"
+            val otherNoteSameId = BackupSnapshot(
+                folders = emptyList(),
+                notes = listOf(
+                    Note(
+                        id = "shared_id_1",
+                        folderId = null,
+                        title = "Outra Anotação Totalmente Diferente",
+                        content = "Conteúdo restaurado que NÃO pode ser sobrescrito",
+                        paperTone = PaperTone.TECH_DARK,
+                        paperPattern = PaperPattern.PONTILHADO,
+                        fontSize = FontSize.NORMAL,
+                        isPinned = true,
+                        createdAt = baseTime + 999_999L,
+                        updatedAt = baseTime + 999_999L,
+                        deletedAt = null,
+                        deletedWithFolder = false
+                    )
+                ),
+                theme = "day",
+                viewMode = "list",
+                defaultPaper = PaperTone.MINIMALIST_PRO.id,
+                fontSize = FontSize.NORMAL.id,
+                createdAt = baseTime + 1_000_000L
+            )
+            val result = coordinator.restoreSafely(BackupManager.exportUnencryptedAvb(otherNoteSameId), null)
+            assertTrue(result is SafeRestoreResult.Success)
+
+            val item = notesRepository.getRecoverableDraftItem("draft_reused_id")!!
+            assertTrue(item.isPreRestoreDraft)
+            assertEquals(DraftRecoveryConflict.TARGET_NOTE_IDENTITY_MISMATCH, item.conflict)
+            assertTrue(item.requiresCopyRecovery)
+
+            // Mesmo que um chamador passe recoveryAsCopy = false, o ViewModel deve forçar cópia com novo UUID
+            val vm = NoteEditorViewModel(NotesRepositoryPersistenceGateway(notesRepository), persistenceScope)
+            val loaded = CompletableDeferred<Note?>()
+            vm.ensureSession(
+                sessionNonce = "nonce-reused",
+                requestedNoteId = "shared_id_1",
+                initialFolderId = item.resolvedFolderId,
+                initialHasUnsavedContent = true,
+                recoveryDraftId = "draft_reused_id",
+                recoveryAsCopy = false
+            ) { loaded.complete(it) }
+            val loadedDisplay = loaded.await()!!
+            assertNotEquals("shared_id_1", loadedDisplay.id)
+
+            val closeResult = CompletableDeferred<CloseFlushResult>()
+            vm.closeSession(
+                sessionNonce = "nonce-reused",
+                title = loadedDisplay.title,
+                content = loadedDisplay.content,
+                folderId = null,
+                paperTone = loadedDisplay.paperTone,
+                paperPattern = loadedDisplay.paperPattern,
+                fontSize = loadedDisplay.fontSize,
+                isPinned = loadedDisplay.isPinned,
+                createdAt = loadedDisplay.createdAt,
+                isEffectivelyEmpty = false
+            ) { closeResult.complete(it) }
+            assertEquals(CloseFlushResult.Success, closeResult.await())
+
+            // Nota restaurada "shared_id_1" permanece 100% intacta e o rascunho virou uma nova nota separada
+            val restoredTarget = notesRepository.getNote("shared_id_1")!!
+            assertEquals("Outra Anotação Totalmente Diferente", restoredTarget.title)
+            assertEquals("Conteúdo restaurado que NÃO pode ser sobrescrito", restoredTarget.content)
+            assertEquals(2, notesRepository.getAllNotesList().size)
+        } finally {
+            persistenceScope.cancel()
+            Dispatchers.resetMain()
+        }
+    }
+
+    // 22. Pasta do rascunho substituída por outra com mesmo ID durante restauração é detectada e neutralizada
+    @Test
+    fun scenario22_postRestoreDraft_folderReplacedWithSameId_resetsFolderToUnassigned() = runBlocking {
+        seedLocalState(folderId = "f_same_id", folderName = "Trabalho")
+        notesRepository.saveDraftCheckpoint(
+            DraftCheckpoint(
+                draftId = "draft_folder_replaced",
+                sessionId = "sess_folder",
+                targetNoteId = "new_note_draft_uuid",
+                isNewNote = true,
+                title = "Nova nota em Trabalho",
+                content = "Texto da nova nota",
+                folderId = "f_same_id",
+                paperTone = PaperTone.MINIMALIST_PRO,
+                paperPattern = PaperPattern.LINHAS,
+                fontSize = FontSize.NORMAL,
+                isPinned = false,
+                initialFolderId = "f_same_id",
+                fallbackSourceFolderId = "f_same_id",
+                initialPaperTone = PaperTone.MINIMALIST_PRO,
+                initialPaperPattern = PaperPattern.LINHAS,
+                initialFontSize = FontSize.NORMAL,
+                baseNoteUpdatedAt = null,
+                noteCreatedAt = baseTime + 50,
+                checkpointRevision = 1L,
+                createdAt = baseTime + 50,
+                updatedAt = baseTime + 60
+            )
+        ).getOrThrow()
+
+        // Backup possui outra pasta ("Receitas", createdAt distinto) usando o mesmo ID "f_same_id"
+        val replacedFolderBackup = sampleSnapshot(
+            folderId = "f_same_id",
+            folderName = "Receitas",
+            noteId = "n_recipe",
+            noteTitle = "Bolo",
+            noteContent = "Ingredientes"
+        ).let { snap ->
+            snap.copy(
+                folders = listOf(snap.folders.single().copy(createdAt = baseTime + 77_777L))
+            )
+        }
+        val restoreResult = coordinator.restoreSafely(BackupManager.exportUnencryptedAvb(replacedFolderBackup), null)
+        assertTrue(restoreResult is SafeRestoreResult.Success)
+
+        val item = notesRepository.getRecoverableDraftItem("draft_folder_replaced")!!
+        assertEquals(DraftRecoveryConflict.NONE, item.conflict)
+        assertEquals(DraftFolderConflict.FOLDER_REPLACED, item.folderConflict)
+        assertTrue(item.folderMissingFallback)
+        assertNull(item.resolvedFolderId)
+        assertNull(item.folderDisplayName)
+    }
+
+    // 23. Rascunho de nova anotação + múltiplos rascunhos ativos para a mesma anotação após restauração
+    @Test
+    fun scenario23_postRestoreDraft_newNoteAndMultipleActiveDraftsForSameNote_trackedAndIsolated() = runBlocking {
+        seedLocalState(noteId = "n_multi", noteTitle = "Nota Multi")
+        val draftNew = DraftCheckpoint(
+            draftId = "draft_new_unconsolidated",
+            sessionId = "sess_new",
+            targetNoteId = "uuid_new_local_note",
+            isNewNote = true,
+            title = "Ideia Nova",
+            content = "Ainda não consolidada antes da restauração",
+            folderId = null,
+            paperTone = PaperTone.MINIMALIST_PRO,
+            paperPattern = PaperPattern.LINHAS,
+            fontSize = FontSize.NORMAL,
+            isPinned = false,
+            initialFolderId = null,
+            fallbackSourceFolderId = null,
+            initialPaperTone = PaperTone.MINIMALIST_PRO,
+            initialPaperPattern = PaperPattern.LINHAS,
+            initialFontSize = FontSize.NORMAL,
+            baseNoteUpdatedAt = null,
+            noteCreatedAt = baseTime + 10,
+            checkpointRevision = 1L,
+            createdAt = baseTime + 10,
+            updatedAt = baseTime + 20
+        )
+        val draftExisting1 = draftNew.copy(
+            draftId = "draft_multi_1",
+            sessionId = "sess_m1",
+            targetNoteId = "n_multi",
+            isNewNote = false,
+            title = "Rascunho 1",
+            baseNoteUpdatedAt = baseTime + 20,
+            noteCreatedAt = baseTime,
+            updatedAt = baseTime + 30
+        )
+        val draftExisting2 = draftExisting1.copy(
+            draftId = "draft_multi_2",
+            sessionId = "sess_m2",
+            title = "Rascunho 2",
+            updatedAt = baseTime + 40
+        )
+        notesRepository.saveDraftCheckpoint(draftNew).getOrThrow()
+        notesRepository.saveDraftCheckpoint(draftExisting1).getOrThrow()
+        notesRepository.saveDraftCheckpoint(draftExisting2).getOrThrow()
+
+        // Restaura um backup que contém exatamente n_multi na mesma versão base
+        val sameNoteBackup = BackupSnapshot(
+            folders = notesRepository.getAllFoldersList(),
+            notes = listOf(notesRepository.getNote("n_multi")!!),
+            theme = "day",
+            viewMode = "list",
+            defaultPaper = PaperTone.MINIMALIST_PRO.id,
+            fontSize = FontSize.NORMAL.id,
+            createdAt = baseTime + 100
+        )
+        val res = coordinator.restoreSafely(BackupManager.exportUnencryptedAvb(sameNoteBackup), null)
+        assertTrue(res is SafeRestoreResult.Success)
+
+        val recoverable = notesRepository.observeRecoverableDrafts().first().associateBy { it.checkpoint.draftId }
+        assertEquals(3, recoverable.size)
+
+        val newItem = recoverable["draft_new_unconsolidated"]!!
+        assertEquals(DraftRecoveryConflict.NONE, newItem.conflict)
+        assertFalse(newItem.requiresCopyRecovery)
+        assertEquals(1, newItem.siblingDraftsCountForTarget)
+
+        val multi1 = recoverable["draft_multi_1"]!!
+        val multi2 = recoverable["draft_multi_2"]!!
+        assertTrue(multi1.isPreRestoreDraft)
+        assertTrue(multi2.isPreRestoreDraft)
+        assertEquals(2, multi1.siblingDraftsCountForTarget)
+        assertEquals(2, multi2.siblingDraftsCountForTarget)
+        assertEquals(DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY, multi1.conflict)
+    }
+
+    // 24. Interrupção abrupta entre Room e DataStore + falha no rollback mantém trava e recupera na reinicialização
+    @Test
+    fun scenario24_crashBetweenRoomAndDataStore_andRollbackRetryOnStartup() = runBlocking {
+        val local = seedLocalState()
+        val draft = DraftCheckpoint(
+            draftId = "draft_crash_window",
+            sessionId = "sess_cw",
+            targetNoteId = "n_local",
+            isNewNote = false,
+            title = "Rascunho antes da interrupção",
+            content = "Conteúdo local",
+            folderId = "f_local",
+            paperTone = PaperTone.ARCTIC_FRESH,
+            paperPattern = PaperPattern.LINHAS,
+            fontSize = FontSize.NORMAL,
+            isPinned = false,
+            initialFolderId = "f_local",
+            fallbackSourceFolderId = "f_local",
+            initialPaperTone = PaperTone.ARCTIC_FRESH,
+            initialPaperPattern = PaperPattern.LINHAS,
+            initialFontSize = FontSize.NORMAL,
+            baseNoteUpdatedAt = baseTime + 20,
+            noteCreatedAt = baseTime,
+            checkpointRevision = 1L,
+            createdAt = baseTime + 25,
+            updatedAt = baseTime + 30
+        )
+        notesRepository.saveDraftCheckpoint(draft).getOrThrow()
+
+        // Simula falha dupla (apply falha E rollback inicial falha no DataStore -> marcador deve permanecer!)
+        val realPrefsPort = DataStorePreferencesBackupPort(preferencesRepository)
+        var failAllPrefsWrites = true
+        val brokenPrefsPort = object : PreferencesBackupPort by realPrefsPort {
+            override suspend fun applyPreferencesAndPreRestoreContext(
+                snapshot: AppPreferencesSnapshot,
+                preRestoreRecords: List<PreRestoreDraftRecord>
+            ) {
+                if (failAllPrefsWrites) {
+                    throw IllegalStateException("Falha simulada persistente no DataStore")
+                }
+                realPrefsPort.applyPreferencesAndPreRestoreContext(snapshot, preRestoreRecords)
+            }
+        }
+        val failingCoordinator = BackupRestoreCoordinator(
+            roomPort = RepositoryRoomBackupPort(notesRepository),
+            preferencesPort = brokenPrefsPort,
+            preventiveStore = preventiveStore
+        )
+
+        val result = failingCoordinator.restoreSafely(BackupManager.exportUnencryptedAvb(sampleSnapshot()), null)
+        assertTrue(result is SafeRestoreResult.Failure)
+        val failure = result as SafeRestoreResult.Failure
+        assertFalse(failure.rollbackSucceeded)
+        // Marcador e backup preventivo DEVEM permanecer no disco para recuperação no próximo boot
+        assertTrue(coordinator.hasPendingInterruptedRestoreSync())
+        assertTrue(preventiveStore.isRestoreInProgress())
+
+        // Simula reinicialização do app com o DataStore novamente operacional (gate de MainActivity)
+        failAllPrefsWrites = false
+        val recovered = coordinator.recoverInterruptedRestoreIfNeeded()
+        assertTrue(recovered)
+        assertFalse(coordinator.hasPendingInterruptedRestoreSync())
+        assertTrue(notesRepository.verifyDatabaseMatches(local))
+        assertEquals("compact", preferencesRepository.readPreferencesSnapshot().viewMode)
+        assertTrue(preferencesRepository.readPreRestoreDraftRecords().isEmpty())
+        assertFalse(notesRepository.getRecoverableDraftItem("draft_crash_window")!!.isPreRestoreDraft)
+    }
+
+    // 25. Compatibilidade retroativa PBKDF2 120.000 iterações + autenticação AAD do campo iterations
+    @Test
+    fun scenario25_pbkdf2Legacy120kEnvelope_decryptsAndAuthenticatesIterationsAad() {
+        val snapshot = sampleSnapshot()
+        val modernEnvelope = JSONObject(BackupManager.exportEncryptedAvb(snapshot, "SenhaCompat123"))
+        assertEquals(210_000, modernEnvelope.getJSONObject("crypto").getInt("iterations"))
+
+        // Constrói um envelope válido v2 com 120.000 iterações (simulando arquivo gerado anteriormente)
+        val unencrypted = JSONObject(BackupManager.exportUnencryptedAvb(snapshot))
+        val payloadJson = unencrypted.getString("payload")
+        val header = BackupManager.inspectEnvelope(modernEnvelope.toString())
+        val legacyIterations = 120_000
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
+        val spec = PBEKeySpec("SenhaCompat123".toCharArray(), salt, legacyIterations, 256)
+        val keyBytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
+        val aad = "${header.appFamilyId}|${header.product}|${header.format}|${header.formatVersion}|${header.schemaVersion}|${header.minAppVersion}|${header.createdAt}|true|${BackupManager.KDF_ALGORITHM}|$legacyIterations|256|${BackupManager.CIPHER_ALGORITHM}|128"
+            .toByteArray(StandardCharsets.UTF_8)
+        cipher.updateAAD(aad)
+        val ciphertext = cipher.doFinal(payloadJson.toByteArray(StandardCharsets.UTF_8))
+
+        val legacy120kEnvelope = JSONObject().apply {
+            put("appFamilyId", header.appFamilyId)
+            put("product", header.product)
+            put("format", header.format)
+            put("formatVersion", header.formatVersion)
+            put("schemaVersion", header.schemaVersion)
+            put("minAppVersion", header.minAppVersion)
+            put("createdAt", header.createdAt)
+            put("encrypted", true)
+            put("crypto", JSONObject().apply {
+                put("kdf", BackupManager.KDF_ALGORITHM)
+                put("iterations", legacyIterations)
+                put("keyLengthBits", 256)
+                put("cipher", BackupManager.CIPHER_ALGORITHM)
+                put("tagLengthBits", 128)
+                put("salt", Base64.getEncoder().encodeToString(salt))
+                put("iv", Base64.getEncoder().encodeToString(iv))
+                put("ciphertext", Base64.getEncoder().encodeToString(ciphertext))
+            })
+        }
+
+        val decoded = BackupManager.validateAndDecodeAvb(legacy120kEnvelope.toString(), "SenhaCompat123")
+        assertEquals(snapshot.notes.single().content, decoded.notes.single().content)
+
+        // Adulterar o campo iterations no JSON deve falhar na verificação AAD/GCM
+        legacy120kEnvelope.getJSONObject("crypto").put("iterations", 100_000)
+        try {
+            BackupManager.validateAndDecodeAvb(legacy120kEnvelope.toString(), "SenhaCompat123")
+            fail("Alteração em crypto.iterations deveria falhar na verificação AAD")
+        } catch (e: BackupValidationException.InvalidPasswordOrAuth) {
+            assertTrue(e.message!!.contains("autenticação") || e.message!!.contains("Senha"))
+        }
     }
 }

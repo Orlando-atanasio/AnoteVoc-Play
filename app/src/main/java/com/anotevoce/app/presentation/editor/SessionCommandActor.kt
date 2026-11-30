@@ -77,7 +77,8 @@ class SessionCommandActor(
         initialHasUnsavedContent: Boolean,
         openingMetadata: SessionOpeningMetadata,
         recoveredDraft: DraftCheckpoint? = null,
-        recoveredFolderId: String? = null
+        recoveredFolderId: String? = null,
+        useRecoveredFolderOverride: Boolean = false
     ) {
         stateMutex.withLock {
             if (terminated) return
@@ -85,13 +86,14 @@ class SessionCommandActor(
                 val restoredRev = maxOf(recoveredDraft.checkpointRevision + 1L, 1L)
                 val restoredCreatedAt = recoveredDraft.createdAt
                 draftCreatedAtMs = restoredCreatedAt
+                val safeFolderId = if (useRecoveredFolderOverride) recoveredFolderId else (recoveredFolderId ?: recoveredDraft.folderId)
                 val restoredSnapshot = EditorDraftSnapshot(
                     sessionId = sessionId,
                     noteId = noteId,
                     revision = restoredRev,
                     title = recoveredDraft.title,
                     content = recoveredDraft.content,
-                    folderId = recoveredFolderId ?: recoveredDraft.folderId,
+                    folderId = safeFolderId,
                     paperTone = recoveredDraft.paperTone,
                     paperPattern = recoveredDraft.paperPattern,
                     fontSize = recoveredDraft.fontSize,

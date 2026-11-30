@@ -103,8 +103,15 @@ data class DraftCheckpoint(
 enum class DraftRecoveryConflict {
     NONE,
     ORIGINAL_MODIFIED_EXTERNALLY,
+    TARGET_NOTE_IDENTITY_MISMATCH,
     ORIGINAL_TRASHED,
     ORIGINAL_DELETED
+}
+
+enum class DraftFolderConflict {
+    NONE,
+    FOLDER_MISSING,
+    FOLDER_REPLACED
 }
 
 data class RecoverableDraftItem(
@@ -113,6 +120,15 @@ data class RecoverableDraftItem(
     val resolvedFolderId: String?,
     val folderMissingFallback: Boolean,
     val folderDisplayName: String?,
-    val originalNoteUpdatedAt: Long?
-)
+    val originalNoteUpdatedAt: Long?,
+    val folderConflict: DraftFolderConflict = if (folderMissingFallback) DraftFolderConflict.FOLDER_MISSING else DraftFolderConflict.NONE,
+    val isPreRestoreDraft: Boolean = false,
+    val siblingDraftsCountForTarget: Int = 1
+) {
+    val requiresCopyRecovery: Boolean
+        get() = conflict == DraftRecoveryConflict.ORIGINAL_DELETED ||
+            conflict == DraftRecoveryConflict.ORIGINAL_TRASHED ||
+            conflict == DraftRecoveryConflict.TARGET_NOTE_IDENTITY_MISMATCH ||
+            (checkpoint.isNewNote && conflict == DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY)
+}
 

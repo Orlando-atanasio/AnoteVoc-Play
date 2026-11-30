@@ -180,13 +180,14 @@ class NoteEditorViewModel(
             val recoveredCheckpoint = recoverable?.checkpoint
 
             if (recoveredCheckpoint != null) {
-                val existingTargetNote = if (!recoveryAsCopy && !recoveredCheckpoint.isNewNote && recoveredCheckpoint.targetNoteId != null) {
+                val effectiveRecoveryAsCopy = recoveryAsCopy || recoverable.requiresCopyRecovery
+                val existingTargetNote = if (!effectiveRecoveryAsCopy && !recoveredCheckpoint.isNewNote && recoveredCheckpoint.targetNoteId != null) {
                     gateway.loadNote(recoveredCheckpoint.targetNoteId)?.takeIf { it.deletedAt == null }
                 } else {
                     null
                 }
-                val finalNoteId = if (recoveryAsCopy) {
-                    provisionalNoteId
+                val finalNoteId = if (effectiveRecoveryAsCopy) {
+                    if (recoveryAsCopy) provisionalNoteId else UUID.randomUUID().toString()
                 } else {
                     recoveredCheckpoint.targetNoteId ?: provisionalNoteId
                 }
@@ -227,12 +228,12 @@ class NoteEditorViewModel(
 
                 val resolvedFolderId = recoverable.resolvedFolderId
                 val openingMetadata = SessionOpeningMetadata(
-                    initialFolderId = recoveredCheckpoint.initialFolderId,
+                    initialFolderId = resolvedFolderId,
                     fallbackSourceFolderId = recoveredCheckpoint.fallbackSourceFolderId,
                     initialPaperTone = recoveredCheckpoint.initialPaperTone,
                     initialPaperPattern = recoveredCheckpoint.initialPaperPattern,
                     initialFontSize = recoveredCheckpoint.initialFontSize,
-                    baseNoteUpdatedAt = if (recoveryAsCopy) null else (existingTargetNote?.updatedAt ?: recoveredCheckpoint.baseNoteUpdatedAt)
+                    baseNoteUpdatedAt = if (effectiveRecoveryAsCopy) null else (existingTargetNote?.updatedAt ?: recoveredCheckpoint.baseNoteUpdatedAt)
                 )
                 val restoredDisplay = Note(
                     id = finalNoteId,
@@ -252,11 +253,12 @@ class NoteEditorViewModel(
                 if (activeActor === targetActor) {
                     loadedDisplayNote = restoredDisplay
                     targetActor.markLoaded(
-                        loadedNote = if (recoveryAsCopy) null else existingTargetNote,
+                        loadedNote = if (effectiveRecoveryAsCopy) null else existingTargetNote,
                         initialHasUnsavedContent = true,
                         openingMetadata = openingMetadata,
                         recoveredDraft = recoveredCheckpoint,
-                        recoveredFolderId = resolvedFolderId
+                        recoveredFolderId = resolvedFolderId,
+                        useRecoveredFolderOverride = true
                     )
                     onLoaded(restoredDisplay)
                 }

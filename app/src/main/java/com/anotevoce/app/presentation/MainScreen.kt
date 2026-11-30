@@ -72,7 +72,9 @@ import java.util.Locale
 fun MainScreen(
     app: AnoteVoceApp,
     sharedNote: Pair<String, String>? = null,
-    onClearSharedNote: () -> Unit = {}
+    onClearSharedNote: () -> Unit = {},
+    startupRecoveryNotice: String? = null,
+    onClearStartupRecoveryNotice: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -112,17 +114,10 @@ fun MainScreen(
         }
     }
 
-    // Recupera automaticamente caso uma restauração anterior tenha sido interrompida no meio
-    LaunchedEffect(Unit) {
-        val recovered = withContext(Dispatchers.IO) {
-            app.backupRestoreCoordinator.recoverInterruptedRestoreIfNeeded()
-        }
-        if (recovered) {
-            Toast.makeText(
-                context,
-                "Uma restauração interrompida anteriormente foi revertida com segurança.",
-                Toast.LENGTH_LONG
-            ).show()
+    LaunchedEffect(startupRecoveryNotice) {
+        if (!startupRecoveryNotice.isNullOrBlank()) {
+            Toast.makeText(context, startupRecoveryNotice, Toast.LENGTH_LONG).show()
+            onClearStartupRecoveryNotice()
         }
     }
 
@@ -1741,6 +1736,7 @@ fun MainScreen(
             title = {
                 Text(
                     text = when (item.conflict) {
+                        DraftRecoveryConflict.TARGET_NOTE_IDENTITY_MISMATCH -> "Conflito de identidade após restauração"
                         DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY -> "Conflito ao recuperar rascunho"
                         DraftRecoveryConflict.ORIGINAL_TRASHED,
                         DraftRecoveryConflict.ORIGINAL_DELETED -> "Nota original indisponível"
@@ -1759,6 +1755,21 @@ fun MainScreen(
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (item.isPreRestoreDraft) {
+                        Text(
+                            text = "Este rascunho foi criado antes de uma restauração de backup.",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (item.siblingDraftsCountForTarget > 1) {
+                        Text(
+                            text = "Existem ${item.siblingDraftsCountForTarget} rascunhos ativos vinculados a esta mesma anotação.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant
@@ -1783,17 +1794,38 @@ fun MainScreen(
                             )
                         }
                     }
-                    if (item.folderMissingFallback) {
-                        Text(
-                            text = "A pasta original não está mais disponível; o rascunho será recuperado em \"Todas no meu phone\".",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    when (item.folderConflict) {
+                        DraftFolderConflict.FOLDER_REPLACED -> {
+                            Text(
+                                text = "A pasta original foi substituída por outra durante a restauração; para evitar associação incorreta, o rascunho será recuperado em \"Todas no meu phone\".",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        DraftFolderConflict.FOLDER_MISSING -> {
+                            Text(
+                                text = "A pasta original não está mais disponível; o rascunho será recuperado em \"Todas no meu phone\".",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        DraftFolderConflict.NONE -> Unit
                     }
                     when (item.conflict) {
+                        DraftRecoveryConflict.TARGET_NOTE_IDENTITY_MISMATCH -> {
+                            Text(
+                                text = "A anotação atual com este ID não corresponde à nota ou versão original deste rascunho. A sobrescrita automática foi bloqueada para proteger seus dados; recupere como uma nova nota ou descarte.",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                         DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY -> {
                             Text(
-                                text = "A nota original foi alterada após este rascunho. Escolha recuperar como uma nova cópia segura ou substituir a nota original.",
+                                text = if (checkpoint.isNewNote) {
+                                    "Já existe uma anotação com este mesmo identificador após a restauração. Recupere este rascunho como uma nova nota segura."
+                                } else {
+                                    "A nota original difere da base deste rascunho. Escolha recuperar como uma nova cópia segura ou substituir a nota original."
+                                },
                                 fontSize = 12.5.sp,
                                 color = MaterialTheme.colorScheme.error
                             )
@@ -1821,16 +1853,32 @@ fun MainScreen(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    when (item.conflict) {
-                        DraftRecoveryConflict.NONE -> {
+                    when {
+                        item.requiresCopyRecovery -> {
+                            Button(
+                                onClick = { openRecoveredDraft(true) },
+                                modifier = Modifier.testTag("dialog_recover_as_new_button")
+                            ) {
+                                Text("Recuperar como nova nota")
+                            }
+                        }
+                        item.conflict == DraftRecoveryConflict.NONE -> {
                             Button(
                                 onClick = { openRecoveredDraft(false) },
                                 modifier = Modifier.testTag("dialog_recover_draft_button")
                             ) {
                                 Text("Recuperar")
                             }
+                            if (item.siblingDraftsCountForTarget > 1) {
+                                TextButton(
+                                    onClick = { openRecoveredDraft(true) },
+                                    modifier = Modifier.testTag("dialog_recover_copy_button")
+                                ) {
+                                    Text("Recuperar como cópia")
+                                }
+                            }
                         }
-                        DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY -> {
+                        item.conflict == DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY -> {
                             Button(
                                 onClick = { openRecoveredDraft(true) },
                                 modifier = Modifier.testTag("dialog_recover_copy_button")
@@ -1842,15 +1890,6 @@ fun MainScreen(
                                 modifier = Modifier.testTag("dialog_recover_overwrite_button")
                             ) {
                                 Text("Substituir original")
-                            }
-                        }
-                        DraftRecoveryConflict.ORIGINAL_TRASHED,
-                        DraftRecoveryConflict.ORIGINAL_DELETED -> {
-                            Button(
-                                onClick = { openRecoveredDraft(true) },
-                                modifier = Modifier.testTag("dialog_recover_as_new_button")
-                            ) {
-                                Text("Recuperar como nova nota")
                             }
                         }
                     }

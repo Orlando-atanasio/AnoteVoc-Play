@@ -14,8 +14,8 @@ class AnoteVoceApp : Application() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
     val database by lazy { AppDatabase.getInstance(this) }
-    val notesRepository by lazy { NotesRepository(database) }
     val userPreferencesRepository by lazy { UserPreferencesRepository(this) }
+    val notesRepository by lazy { NotesRepository(database, userPreferencesRepository) }
     val backupRestoreCoordinator by lazy {
         BackupRestoreCoordinator(
             context = this,
