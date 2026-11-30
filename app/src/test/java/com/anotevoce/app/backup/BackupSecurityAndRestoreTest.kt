@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Looper
 import android.provider.OpenableColumns
 import org.robolectric.fakes.RoboCursor
 import androidx.room.Room
@@ -37,6 +38,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -62,6 +64,7 @@ import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.system.measureTimeMillis
 
 @OptIn(ExperimentalCoroutinesApi::class)
 
@@ -232,7 +235,7 @@ class BackupSecurityAndRestoreTest {
         assertEquals(FontSize.GRANDE.id, restoredPrefs.fontSize)
     }
 
-    // 2. Exportação e restauração completa criptografada (PBKDF2 120k + AES-256-GCM + AAD)
+    // 2. Exportação e restauração completa criptografada (PBKDF2 600k + AES-256-GCM + AAD)
     @Test
     fun scenario02_exportAndRestoreEncryptedAvb_verifiesKdfAndRoundTrip() = runBlocking {
         seedLocalState()
@@ -245,6 +248,7 @@ class BackupSecurityAndRestoreTest {
         assertTrue(envelopeJson.getBoolean("encrypted"))
         val crypto = envelopeJson.getJSONObject("crypto")
         assertEquals(BackupManager.KDF_ALGORITHM, crypto.getString("kdf"))
+        assertEquals(600_000, crypto.getInt("iterations"))
         assertEquals(BackupManager.ITERATIONS, crypto.getInt("iterations"))
         assertEquals(BackupManager.CIPHER_ALGORITHM, crypto.getString("cipher"))
 
@@ -1077,30 +1081,26 @@ class BackupSecurityAndRestoreTest {
         assertFalse(notesRepository.getRecoverableDraftItem("draft_crash_window")!!.isPreRestoreDraft)
     }
 
-    // 25. Compatibilidade retroativa PBKDF2 120.000 iterações + autenticação AAD do campo iterations
-    @Test
-    fun scenario25_pbkdf2Legacy120kEnvelope_decryptsAndAuthenticatesIterationsAad() {
-        val snapshot = sampleSnapshot()
-        val modernEnvelope = JSONObject(BackupManager.exportEncryptedAvb(snapshot, "SenhaCompat123"))
-        assertEquals(210_000, modernEnvelope.getJSONObject("crypto").getInt("iterations"))
-
-        // Constrói um envelope válido v2 com 120.000 iterações (simulando arquivo gerado anteriormente)
+    private fun buildEncryptedV2EnvelopeWithIterations(
+        snapshot: BackupSnapshot,
+        password: String,
+        iterations: Int
+    ): JSONObject {
         val unencrypted = JSONObject(BackupManager.exportUnencryptedAvb(snapshot))
         val payloadJson = unencrypted.getString("payload")
-        val header = BackupManager.inspectEnvelope(modernEnvelope.toString())
-        val legacyIterations = 120_000
+        val header = BackupManager.inspectEnvelope(unencrypted.toString())
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val iv = ByteArray(12).also { SecureRandom().nextBytes(it) }
-        val spec = PBEKeySpec("SenhaCompat123".toCharArray(), salt, legacyIterations, 256)
+        val spec = PBEKeySpec(password.toCharArray(), salt, iterations, 256)
         val keyBytes = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, iv))
-        val aad = "${header.appFamilyId}|${header.product}|${header.format}|${header.formatVersion}|${header.schemaVersion}|${header.minAppVersion}|${header.createdAt}|true|${BackupManager.KDF_ALGORITHM}|$legacyIterations|256|${BackupManager.CIPHER_ALGORITHM}|128"
+        val aad = "${header.appFamilyId}|${header.product}|${header.format}|${header.formatVersion}|${header.schemaVersion}|${header.minAppVersion}|${header.createdAt}|true|${BackupManager.KDF_ALGORITHM}|$iterations|256|${BackupManager.CIPHER_ALGORITHM}|128"
             .toByteArray(StandardCharsets.UTF_8)
         cipher.updateAAD(aad)
         val ciphertext = cipher.doFinal(payloadJson.toByteArray(StandardCharsets.UTF_8))
 
-        val legacy120kEnvelope = JSONObject().apply {
+        return JSONObject().apply {
             put("appFamilyId", header.appFamilyId)
             put("product", header.product)
             put("format", header.format)
@@ -1111,7 +1111,7 @@ class BackupSecurityAndRestoreTest {
             put("encrypted", true)
             put("crypto", JSONObject().apply {
                 put("kdf", BackupManager.KDF_ALGORITHM)
-                put("iterations", legacyIterations)
+                put("iterations", iterations)
                 put("keyLengthBits", 256)
                 put("cipher", BackupManager.CIPHER_ALGORITHM)
                 put("tagLengthBits", 128)
@@ -1120,17 +1120,108 @@ class BackupSecurityAndRestoreTest {
                 put("ciphertext", Base64.getEncoder().encodeToString(ciphertext))
             })
         }
+    }
 
-        val decoded = BackupManager.validateAndDecodeAvb(legacy120kEnvelope.toString(), "SenhaCompat123")
-        assertEquals(snapshot.notes.single().content, decoded.notes.single().content)
+    // 25. Compatibilidade retroativa PBKDF2 (120.000 e 210.000 iterações) + nova configuração (600.000) + AAD
+    @Test
+    fun scenario25_pbkdf2Legacy120kAnd210kAndModern600k_decryptAndAuthenticateIterationsAad() = runBlocking {
+        val local = seedLocalState()
+        val snapshot = sampleSnapshot()
 
-        // Adulterar o campo iterations no JSON deve falhar na verificação AAD/GCM
-        legacy120kEnvelope.getJSONObject("crypto").put("iterations", 100_000)
-        try {
-            BackupManager.validateAndDecodeAvb(legacy120kEnvelope.toString(), "SenhaCompat123")
-            fail("Alteração em crypto.iterations deveria falhar na verificação AAD")
-        } catch (e: BackupValidationException.InvalidPasswordOrAuth) {
-            assertTrue(e.message!!.contains("autenticação") || e.message!!.contains("Senha"))
+        // Configuração atual OWASP (600.000 iterações)
+        val modernEnvelope = JSONObject(BackupManager.exportEncryptedAvb(snapshot, "SenhaCompat123"))
+        assertEquals(600_000, modernEnvelope.getJSONObject("crypto").getInt("iterations"))
+        val modernDecoded = BackupManager.validateAndDecodeAvb(modernEnvelope.toString(), "SenhaCompat123")
+        assertEquals(snapshot.notes.single().content, modernDecoded.notes.single().content)
+
+        // Envelopes v2 legados válidos com 120.000 e 210.000 iterações continuam legíveis
+        for (legacyIterations in listOf(120_000, 210_000)) {
+            val legacyEnvelope = buildEncryptedV2EnvelopeWithIterations(snapshot, "SenhaCompat123", legacyIterations)
+            val decoded = BackupManager.validateAndDecodeAvb(legacyEnvelope.toString(), "SenhaCompat123")
+            assertEquals(snapshot.notes.single().content, decoded.notes.single().content)
+
+            // Adulterar o campo iterations no JSON deve falhar na verificação AAD/GCM e preservar dados locais
+            val tamperedEnvelope = JSONObject(legacyEnvelope.toString()).apply {
+                getJSONObject("crypto").put("iterations", 100_000)
+            }.toString()
+            val tamperedResult = coordinator.restoreSafely(tamperedEnvelope, "SenhaCompat123")
+            assertTrue(tamperedResult is SafeRestoreResult.Failure)
+            val failure = tamperedResult as SafeRestoreResult.Failure
+            assertEquals(RestoreStage.VALIDATION, failure.stage)
+            assertTrue(failure.cause is BackupValidationException.InvalidPasswordOrAuth)
+            assertTrue(notesRepository.verifyDatabaseMatches(local))
+            assertEquals("compact", preferencesRepository.readPreferencesSnapshot().viewMode)
         }
+    }
+
+    // 26. Adulteração do checksum SHA-256 ou cabeçalho em backup sem senha é rejeitada sem alterar dados locais
+    @Test
+    fun scenario26_tamperedUnencryptedChecksumOrHeader_rejectedWithoutLocalMutation() = runBlocking {
+        val local = seedLocalState()
+        val validAvb = BackupManager.exportUnencryptedAvb(sampleSnapshot())
+
+        // Caso A: checksum SHA-256 alterado (1 byte invertido mantendo 32 bytes válidos em Base64)
+        val alteredDigestRoot = JSONObject(validAvb)
+        val originalDigestBytes = Base64.getDecoder().decode(
+            alteredDigestRoot.getJSONObject("integrity").getString("digest")
+        )
+        originalDigestBytes[0] = (originalDigestBytes[0].toInt() xor 0xFF).toByte()
+        alteredDigestRoot.getJSONObject("integrity").put(
+            "digest",
+            Base64.getEncoder().encodeToString(originalDigestBytes)
+        )
+
+        val digestFailure = coordinator.restoreSafely(alteredDigestRoot.toString(), null)
+        assertTrue(digestFailure is SafeRestoreResult.Failure)
+        assertEquals(RestoreStage.VALIDATION, (digestFailure as SafeRestoreResult.Failure).stage)
+        assertTrue(digestFailure.cause is BackupValidationException.CorruptedIntegrity)
+        assertTrue(notesRepository.verifyDatabaseMatches(local))
+        assertEquals("compact", preferencesRepository.readPreferencesSnapshot().viewMode)
+
+        // Caso B: checksum com tamanho inválido (truncado)
+        val shortDigestRoot = JSONObject(validAvb).apply {
+            getJSONObject("integrity").put("digest", Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3)))
+        }
+        val shortFailure = coordinator.restoreSafely(shortDigestRoot.toString(), null)
+        assertTrue(shortFailure is SafeRestoreResult.Failure)
+        assertTrue((shortFailure as SafeRestoreResult.Failure).cause is BackupValidationException.CorruptedIntegrity)
+        assertTrue(notesRepository.verifyDatabaseMatches(local))
+
+        // Caso C: metadado do cabeçalho alterado sem atualizar checksum
+        val headerTamperedRoot = JSONObject(validAvb).apply {
+            put("createdAt", getLong("createdAt") + 1000L)
+        }
+        val headerFailure = coordinator.restoreSafely(headerTamperedRoot.toString(), null)
+        assertTrue(headerFailure is SafeRestoreResult.Failure)
+        assertTrue((headerFailure as SafeRestoreResult.Failure).cause is BackupValidationException.CorruptedIntegrity)
+        assertTrue(notesRepository.verifyDatabaseMatches(local))
+    }
+
+    // 27. Medição simples de desempenho do PBKDF2-HMAC-SHA256 (600.000 iterações) fora da main thread
+    @Test
+    fun scenario27_pbkdf2_600k_offMainThreadPerformanceMeasurement() = runBlocking {
+        val snapshot = sampleSnapshot()
+        var exported = ""
+        var ranOffMainExport = false
+        var ranOffMainDecrypt = false
+        val mainThread = Looper.getMainLooper().thread
+
+        val exportMs = withContext(Dispatchers.Default) {
+            ranOffMainExport = Thread.currentThread() !== mainThread
+            measureTimeMillis {
+                exported = BackupManager.exportEncryptedAvb(snapshot, "SenhaBenchmark#2026")
+            }
+        }
+        val decryptMs = withContext(Dispatchers.Default) {
+            ranOffMainDecrypt = Thread.currentThread() !== mainThread
+            measureTimeMillis {
+                val decoded = BackupManager.validateAndDecodeAvb(exported, "SenhaBenchmark#2026")
+                assertEquals(snapshot.notes.single().id, decoded.notes.single().id)
+            }
+        }
+
+        assertTrue(ranOffMainExport)
+        assertTrue(ranOffMainDecrypt)
+        println("BENCHMARK_PBKDF2_600K: exportMs=$exportMs decryptMs=$decryptMs")
     }
 }

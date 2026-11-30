@@ -71,9 +71,24 @@ object BackupManager {
     private const val KDF_JCA_ALGORITHM = "PBKDF2WithHmacSHA256"
     const val CIPHER_ALGORITHM = "AES-256-GCM"
     private const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
+
+    /**
+     * Checksum SHA-256 sem chave usado apenas nos arquivos .avb sem senha para detectar
+     * corrupção acidental (truncamento, erro de E/S ou alteração simples).
+     * Limitação conhecida: sem chave secreta compartilhada, um SHA-256 não impede nem detecta
+     * adulteração maliciosa se um agente alterar o payload e recalcular o digest.
+     * Não embutimos chave fixa no APK (seria extraível por engenharia reversa).
+     * Autenticidade criptográfica contra adulteração é garantida apenas no modo com senha
+     * via AES-256-GCM + AAD.
+     */
     const val INTEGRITY_ALGORITHM = "SHA-256"
 
-    const val ITERATIONS = 210_000
+    /**
+     * Alinhado à recomendação da OWASP Password Storage Cheat Sheet para PBKDF2-HMAC-SHA256
+     * (600.000 iterações). Mantemos compatibilidade retroativa na leitura de envelopes v2
+     * já exportados anteriormente com 120.000 e 210.000 iterações via faixa [MIN_ACCEPTED_ITERATIONS, MAX_ACCEPTED_ITERATIONS].
+     */
+    const val ITERATIONS = 600_000
     const val MIN_ACCEPTED_ITERATIONS = 100_000
     const val MAX_ACCEPTED_ITERATIONS = 1_000_000
     const val KEY_LENGTH_BITS = 256

@@ -32,6 +32,13 @@ class NotesRepository(
     companion object {
         private val DIACRITICS_REGEX = "\\p{InCombiningDiacriticalMarks}+".toRegex()
         private const val MAX_DISCARDED_CACHE = 256
+
+        fun normalizeText(input: String): String {
+            return Normalizer.normalize(input, Normalizer.Form.NFD)
+                .replace(DIACRITICS_REGEX, "")
+                .lowercase()
+                .trim()
+        }
     }
 
     private fun draftSessionKey(draftId: String, sessionId: String): String = "$draftId::$sessionId"
@@ -46,12 +53,7 @@ class NotesRepository(
         }
     }
 
-    fun normalizeText(input: String): String {
-        return Normalizer.normalize(input, Normalizer.Form.NFD)
-            .replace(DIACRITICS_REGEX, "")
-            .lowercase()
-            .trim()
-    }
+    fun normalizeText(input: String): String = Companion.normalizeText(input)
 
     // Pastas
     fun getActiveFolders(): Flow<List<Folder>> = folderDao.getActiveFolders()

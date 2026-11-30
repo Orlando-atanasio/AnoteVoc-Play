@@ -59,8 +59,11 @@ import com.anotevoce.app.backup.BackupValidationException
 import com.anotevoce.app.backup.RestoreStage
 import com.anotevoce.app.backup.SafeRestoreResult
 import com.anotevoce.app.domain.model.*
+import com.anotevoce.app.domain.search.AppSearch
+import com.anotevoce.app.domain.search.NoteSearchIndex
 import com.anotevoce.app.presentation.theme.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -149,15 +152,14 @@ fun MainScreen(
     val folderNoteCounts = remember(allActiveNotes) {
         allActiveNotes.groupingBy { it.folderId }.eachCount()
     }
+    val activeFoldersById = remember(folders) {
+        folders.associateBy { it.id }
+    }
     val viewMode by app.userPreferencesRepository.viewMode.collectAsState(initial = "list")
     val currentTheme by app.userPreferencesRepository.theme.collectAsState(initial = "day")
 
     val visibleFolders = remember(folders, drawerFolderQuery) {
-        if (drawerFolderQuery.isBlank()) folders
-        else {
-            val q = app.notesRepository.normalizeText(drawerFolderQuery)
-            folders.filter { app.notesRepository.normalizeText(it.name).contains(q) }
-        }
+        AppSearch.searchActiveFolders(folders, drawerFolderQuery)
     }
 
     val notes = remember(activeView, activeFolderId, allActiveNotes, pinnedNotes, deletedNotes) {
@@ -171,19 +173,69 @@ fun MainScreen(
 
     var isSearchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var isSearchFiltering by remember { mutableStateOf(false) }
 
-    // Lista de Notas Filtradas (busca pesada roda em Dispatchers.Default)
-    val filteredNotes by produceState(initialValue = notes, notes, searchQuery) {
-        if (searchQuery.isBlank()) {
+    fun closeNoteSearch() {
+        isSearchOpen = false
+        searchQuery = ""
+        isSearchFiltering = false
+    }
+
+    fun closeDrawerSearch() {
+        isDrawerSearchVisible = false
+        drawerFolderQuery = ""
+    }
+
+    // Fecha e limpa a busca de pastas sempre que a gaveta lateral for fechada
+    LaunchedEffect(drawerState.isClosed) {
+        if (drawerState.isClosed) {
+            closeDrawerSearch()
+        }
+    }
+
+    // Fecha e limpa a busca de notas ao trocar de área/pasta ou entrar em Apagados
+    LaunchedEffect(activeView, activeFolderId) {
+        closeNoteSearch()
+    }
+
+    val isNoteSearchActive = isSearchOpen && activeView != "trash" && searchQuery.isNotBlank()
+
+    // Índice em memória pré-normalizado para notas ativas, reaproveitando cache incrementalmente
+    val noteSearchIndex by produceState(
+        initialValue = NoteSearchIndex(emptyList(), emptyMap()),
+        allActiveNotes
+    ) {
+        value = withContext(Dispatchers.Default) {
+            AppSearch.buildNoteSearchIndex(allActiveNotes, value.cacheById)
+        }
+    }
+
+    // Lista de Notas Filtradas: busca global em todas as notas ativas via AppSearch com debounce
+    val filteredNotes by produceState(
+        initialValue = notes,
+        notes,
+        allActiveNotes,
+        noteSearchIndex,
+        isSearchOpen,
+        searchQuery,
+        activeView
+    ) {
+        if (!isSearchOpen || activeView == "trash" || searchQuery.isBlank()) {
+            isSearchFiltering = false
             value = notes
         } else {
-            value = withContext(Dispatchers.Default) {
-                val q = app.notesRepository.normalizeText(searchQuery)
-                notes.filter {
-                    app.notesRepository.normalizeText(it.title).contains(q) ||
-                        app.notesRepository.normalizeText(it.content).contains(q)
+            isSearchFiltering = true
+            delay(150L)
+            val result = withContext(Dispatchers.Default) {
+                val indexToUse = if (noteSearchIndex.entries.size == allActiveNotes.size) {
+                    noteSearchIndex
+                } else {
+                    AppSearch.buildNoteSearchIndex(allActiveNotes, noteSearchIndex.cacheById)
                 }
+                AppSearch.searchIndexedNotes(indexToUse, searchQuery)
             }
+            value = result
+            isSearchFiltering = false
         }
     }
 
@@ -191,6 +243,19 @@ fun MainScreen(
     val selectedNoteIds = remember { mutableStateListOf<String>() }
     val isSelectionMode = selectedNoteIds.isNotEmpty()
     var showBatchDeleteConfirmDialog by remember { mutableStateOf(false) }
+
+    // Mantém a seleção restrita apenas às notas atualmente visíveis na lista filtrada
+    LaunchedEffect(filteredNotes) {
+        if (selectedNoteIds.isNotEmpty()) {
+            val visibleIds = filteredNotes.mapTo(HashSet(filteredNotes.size)) { it.id }
+            selectedNoteIds.retainAll(visibleIds)
+        }
+    }
+
+    // Botão Voltar fecha primeiro a busca de notas quando aberta, antes da navegação padrão
+    BackHandler(enabled = isSearchOpen) {
+        closeNoteSearch()
+    }
 
     // Intercepta botão voltar do celular se o modo de seleção estiver ativo
     BackHandler(enabled = isSelectionMode) {
@@ -321,7 +386,7 @@ fun MainScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "O backup é 100% offline, assinado para o AnoteVocê e salvo em formato seguro (.avb).",
+                        "Backup 100% offline em formato .avb exclusivo do AnoteVocê. Sem senha, o checksum SHA-256 detecta apenas corrupção acidental; defina uma senha para criptografia autenticada (AES-256-GCM).",
                         fontSize = 12.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -666,43 +731,58 @@ fun MainScreen(
     }
 
     if (showBatchDeleteConfirmDialog) {
-        val count = selectedNoteIds.size
-        AlertDialog(
-            onDismissRequest = { showBatchDeleteConfirmDialog = false },
-            title = { Text(if (activeView == "trash") "Excluir definitivamente" else "Mover para lixeira") },
-            text = {
-                Text(
-                    if (activeView == "trash")
-                        "Deseja excluir definitivamente $count ${if (count == 1) "nota" else "notas"}? Esta ação não pode ser desfeita."
-                    else
-                        "Deseja mover $count ${if (count == 1) "nota selecionada" else "notas selecionadas"} para a lixeira?"
-                )
-            },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    onClick = {
-                        val idsToDelete = selectedNoteIds.toList()
-                        scope.launch {
-                            if (activeView == "trash") {
-                                app.notesRepository.deletePermanentlyBatch(idsToDelete)
-                                Toast.makeText(context, "$count ${if (count == 1) "nota excluída" else "notas excluídas"} definitivamente", Toast.LENGTH_SHORT).show()
-                            } else {
-                                app.notesRepository.moveToTrashBatch(idsToDelete)
-                                Toast.makeText(context, "$count ${if (count == 1) "nota movida" else "notas movidas"} para a lixeira", Toast.LENGTH_SHORT).show()
-                            }
-                            selectedNoteIds.clear()
-                            showBatchDeleteConfirmDialog = false
-                        }
-                    }
-                ) {
-                    Text(if (activeView == "trash") "Excluir de vez" else "Mover para lixeira")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showBatchDeleteConfirmDialog = false }) { Text("Cancelar") }
+        val visibleSelectedIds = remember(selectedNoteIds.toList(), filteredNotes) {
+            AppSearch.filterVisibleSelection(selectedNoteIds, filteredNotes)
+        }
+        val count = visibleSelectedIds.size
+        LaunchedEffect(count) {
+            if (count == 0) {
+                showBatchDeleteConfirmDialog = false
             }
-        )
+        }
+        if (count > 0) {
+            AlertDialog(
+                onDismissRequest = { showBatchDeleteConfirmDialog = false },
+                title = { Text(if (activeView == "trash") "Excluir definitivamente" else "Mover para lixeira") },
+                text = {
+                    Text(
+                        if (activeView == "trash")
+                            "Deseja excluir definitivamente $count ${if (count == 1) "nota" else "notas"}? Esta ação não pode ser desfeita."
+                        else
+                            "Deseja mover $count ${if (count == 1) "nota selecionada" else "notas selecionadas"} para a lixeira?"
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        onClick = {
+                            val idsToDelete = AppSearch.filterVisibleSelection(selectedNoteIds, filteredNotes)
+                            if (idsToDelete.isEmpty()) {
+                                showBatchDeleteConfirmDialog = false
+                                return@Button
+                            }
+                            val deletedCount = idsToDelete.size
+                            scope.launch {
+                                if (activeView == "trash") {
+                                    app.notesRepository.deletePermanentlyBatch(idsToDelete)
+                                    Toast.makeText(context, "$deletedCount ${if (deletedCount == 1) "nota excluída" else "notas excluídas"} definitivamente", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    app.notesRepository.moveToTrashBatch(idsToDelete)
+                                    Toast.makeText(context, "$deletedCount ${if (deletedCount == 1) "nota movida" else "notas movidas"} para a lixeira", Toast.LENGTH_SHORT).show()
+                                }
+                                selectedNoteIds.clear()
+                                showBatchDeleteConfirmDialog = false
+                            }
+                        }
+                    ) {
+                        Text(if (activeView == "trash") "Excluir de vez" else "Mover para lixeira")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showBatchDeleteConfirmDialog = false }) { Text("Cancelar") }
+                }
+            )
+        }
     }
 
     if (trashNoteSelectedForAction != null) {
@@ -799,12 +879,16 @@ fun MainScreen(
                                 }
                                 isDrawerSearchVisible = !isDrawerSearchVisible
                             },
-                            modifier = Modifier.size(38.dp)
+                            modifier = Modifier
+                                .size(38.dp)
+                                .testTag("drawer_folder_search_toggle")
                         ) {
                             Icon(Icons.Default.Search, contentDescription = "Pesquisar pasta", tint = LightMuted, modifier = Modifier.size(23.dp))
                         }
                         IconButton(
                             onClick = {
+                                closeDrawerSearch()
+                                closeNoteSearch()
                                 scope.launch { drawerState.close() }
                                 activeView = "settings"
                             },
@@ -814,6 +898,8 @@ fun MainScreen(
                         }
                         IconButton(
                             onClick = {
+                                closeDrawerSearch()
+                                closeNoteSearch()
                                 scope.launch { drawerState.close() }
                                 activeView = "trash"
                                 activeFolderId = null
@@ -832,14 +918,18 @@ fun MainScreen(
                         onValueChange = { drawerFolderQuery = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .testTag("drawer_folder_search_input"),
                         placeholder = { Text("Pesquisar pasta...", fontSize = 12.sp) },
                         leadingIcon = {
                             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = LightMuted)
                         },
                         trailingIcon = {
                             if (drawerFolderQuery.isNotEmpty()) {
-                                IconButton(onClick = { drawerFolderQuery = "" }) {
+                                IconButton(
+                                    onClick = { drawerFolderQuery = "" },
+                                    modifier = Modifier.testTag("drawer_folder_search_clear")
+                                ) {
                                     Icon(Icons.Default.Close, contentDescription = "Limpar", modifier = Modifier.size(14.dp))
                                 }
                             }
@@ -870,6 +960,8 @@ fun MainScreen(
                             },
                             selected = activeView == "all" && activeFolderId == null,
                             onClick = {
+                                closeDrawerSearch()
+                                closeNoteSearch()
                                 activeView = "all"
                                 activeFolderId = null
                                 scope.launch { drawerState.close() }
@@ -892,6 +984,8 @@ fun MainScreen(
                             },
                             selected = activeView == "pinned",
                             onClick = {
+                                closeDrawerSearch()
+                                closeNoteSearch()
                                 activeView = "pinned"
                                 activeFolderId = null
                                 scope.launch { drawerState.close() }
@@ -916,6 +1010,8 @@ fun MainScreen(
                             label = { Text(folder.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             selected = activeFolderId == folder.id,
                             onClick = {
+                                closeDrawerSearch()
+                                closeNoteSearch()
                                 activeFolderId = folder.id
                                 activeView = "folder:${folder.id}"
                                 scope.launch { drawerState.close() }
@@ -970,6 +1066,18 @@ fun MainScreen(
                             }
                         )
                     }
+                    if (visibleFolders.isEmpty() && drawerFolderQuery.isNotBlank()) {
+                        item(key = "drawer_empty_folder_search") {
+                            Text(
+                                text = "Nenhuma pasta encontrada",
+                                fontSize = 12.sp,
+                                color = LightMuted,
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .testTag("drawer_empty_folder_search")
+                            )
+                        }
+                    }
                 }
 
                 // Rodapé fixo com Conhecer AnoteVocê Pro e Nova Nota
@@ -981,6 +1089,8 @@ fun MainScreen(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .clickable {
+                                closeDrawerSearch()
+                                closeNoteSearch()
                                 activeView = "pro"
                                 scope.launch { drawerState.close() }
                             }
@@ -1059,10 +1169,11 @@ fun MainScreen(
         Scaffold(
             topBar = {
                 if (isSelectionMode) {
+                    val visibleSelectedCount = AppSearch.filterVisibleSelection(selectedNoteIds, filteredNotes).size
                     TopAppBar(
                         title = {
                             Text(
-                                text = "${selectedNoteIds.size} selecionada${if (selectedNoteIds.size > 1) "s" else ""}",
+                                text = "$visibleSelectedCount selecionada${if (visibleSelectedCount > 1) "s" else ""}",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 16.sp
                             )
@@ -1074,9 +1185,11 @@ fun MainScreen(
                         },
                         actions = {
                             // Selecionar tudo / Desmarcar tudo
+                            val allVisibleSelected = filteredNotes.isNotEmpty() && visibleSelectedCount == filteredNotes.size
                             IconButton(
+                                enabled = filteredNotes.isNotEmpty() && !isSearchFiltering,
                                 onClick = {
-                                    if (selectedNoteIds.size == filteredNotes.size) {
+                                    if (allVisibleSelected) {
                                         selectedNoteIds.clear()
                                     } else {
                                         selectedNoteIds.clear()
@@ -1085,7 +1198,7 @@ fun MainScreen(
                                 }
                             ) {
                                 Icon(
-                                    if (selectedNoteIds.size == filteredNotes.size) Icons.Default.Deselect else Icons.Default.SelectAll,
+                                    if (allVisibleSelected) Icons.Default.Deselect else Icons.Default.SelectAll,
                                     contentDescription = "Selecionar tudo"
                                 )
                             }
@@ -1093,7 +1206,7 @@ fun MainScreen(
                             // Botão Lixeira
                             IconButton(
                                 onClick = { showBatchDeleteConfirmDialog = true },
-                                enabled = selectedNoteIds.isNotEmpty()
+                                enabled = visibleSelectedCount > 0 && !isSearchFiltering
                             ) {
                                 Icon(
                                     Icons.Default.Delete,
@@ -1131,15 +1244,24 @@ fun MainScreen(
                                     Icon(Icons.Default.DeleteSweep, contentDescription = "Esvaziar lixeira", tint = MaterialTheme.colorScheme.error)
                                 }
                             }
-                            IconButton(onClick = {
-                                if (isSearchOpen) {
-                                    searchQuery = ""
+                            if (activeView != "trash") {
+                                IconButton(
+                                    onClick = {
+                                        if (isSearchOpen) {
+                                            closeNoteSearch()
+                                        } else {
+                                            isSearchOpen = true
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("notes_search_toggle")
+                                ) {
+                                    Icon(Icons.Default.Search, contentDescription = "Pesquisar")
                                 }
-                                isSearchOpen = !isSearchOpen
-                            }) {
-                                Icon(Icons.Default.Search, contentDescription = "Pesquisar")
                             }
-                            IconButton(onClick = { activeView = "settings" }) {
+                            IconButton(onClick = {
+                                closeNoteSearch()
+                                activeView = "settings"
+                            }) {
                                 Icon(Icons.Default.Settings, contentDescription = "Configurações")
                             }
                         },
@@ -1173,19 +1295,23 @@ fun MainScreen(
                     .padding(paddingValues)
                     .background(MaterialTheme.colorScheme.background)
             ) {
-                // Barra de busca expansível na tela principal
-                if (isSearchOpen) {
+                // Barra de busca expansível na tela principal (indisponível na área Apagados)
+                if (isSearchOpen && activeView != "trash") {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .testTag("notes_search_input"),
                         placeholder = { Text("Buscar nas suas notas...") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                         trailingIcon = {
                             if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.testTag("notes_search_clear")
+                                ) {
                                     Icon(Icons.Default.Close, contentDescription = "Limpar")
                                 }
                             }
@@ -1372,7 +1498,12 @@ fun MainScreen(
 
                 if (filteredNotes.isEmpty() && (activeView != "trash" || deletedFolders.isEmpty())) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Nenhuma nota por aqui", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
+                        Text(
+                            text = if (isNoteSearchActive) "Nenhuma nota encontrada" else "Nenhuma nota por aqui",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 14.sp,
+                            modifier = Modifier.testTag("empty_notes_message")
+                        )
                     }
                 } else if (viewMode == "grid") {
                     LazyVerticalGrid(
@@ -1388,9 +1519,11 @@ fun MainScreen(
                             contentType = { "grid" }
                         ) { note ->
                             val isSelected = selectedNoteIds.contains(note.id)
+                            val originFolderName = AppSearch.resolveOriginFolderName(note.folderId, activeFoldersById)
                             NoteCard(
                                 note = note,
                                 mode = "grid",
+                                originFolderName = originFolderName,
                                 isSelected = isSelected,
                                 isSelectionMode = isSelectionMode,
                                 paperPainter = getPaperPainter(note.paperTone),
@@ -1431,9 +1564,11 @@ fun MainScreen(
                             contentType = { viewMode }
                         ) { note ->
                             val isSelected = selectedNoteIds.contains(note.id)
+                            val originFolderName = AppSearch.resolveOriginFolderName(note.folderId, activeFoldersById)
                             NoteCard(
                                 note = note,
                                 mode = viewMode,
+                                originFolderName = originFolderName,
                                 isSelected = isSelected,
                                 isSelectionMode = isSelectionMode,
                                 onLongClick = {
@@ -1929,6 +2064,7 @@ fun MainScreen(
 fun NoteCard(
     note: Note,
     mode: String,
+    originFolderName: String = AppSearch.DEFAULT_ORIGIN_FOLDER_LABEL,
     isSelected: Boolean = false,
     isSelectionMode: Boolean = false,
     paperPainter: Painter? = null,
@@ -1936,6 +2072,7 @@ fun NoteCard(
     onClick: () -> Unit
 ) {
     val isGrid = mode == "grid"
+    val isCompact = mode == "compact"
     val cardShape = remember(isGrid) { RoundedCornerShape(if (isGrid) 10.dp else 14.dp) }
     val cardBorder = if (isSelected) {
         BorderStroke(2.5.dp, GreenBrand)
@@ -1988,7 +2125,8 @@ fun NoteCard(
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
-            ),
+            )
+            .testTag("note_card_${note.id}"),
         shape = cardShape,
         border = cardBorder,
         colors = CardDefaults.cardColors(containerColor = cardBackground)
@@ -2044,12 +2182,12 @@ fun NoteCard(
 
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .then(if (isGrid) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
                     .padding(
                         start = if (isGrid) 11.dp else 16.dp,
-                        end = if (mode == "compact" || isGrid) 9.dp else 14.dp,
-                        top = if (mode == "compact" || isGrid) 9.dp else 14.dp,
-                        bottom = if (mode == "compact" || isGrid) 9.dp else 14.dp
+                        end = if (isCompact || isGrid) 9.dp else 14.dp,
+                        top = if (isCompact || isGrid) 9.dp else 14.dp,
+                        bottom = if (isCompact || isGrid) 8.dp else 12.dp
                     )
             ) {
                 Row(
@@ -2062,7 +2200,7 @@ fun NoteCard(
                         fontWeight = FontWeight.Bold,
                         fontSize = when {
                             isGrid -> 12.5.sp
-                            mode == "compact" -> 13.sp
+                            isCompact -> 13.sp
                             else -> 15.sp
                         },
                         lineHeight = if (isGrid) 15.5.sp else 18.sp,
@@ -2093,14 +2231,40 @@ fun NoteCard(
                     }
                 }
 
-                if (mode != "compact") {
-                    Spacer(modifier = Modifier.height(if (isGrid) 5.dp else 6.dp))
+                if (!isCompact) {
+                    Spacer(modifier = Modifier.height(if (isGrid) 4.dp else 6.dp))
                     Text(
                         text = note.displaySnippet,
                         fontSize = if (isGrid) 11.sp else 12.sp,
-                        lineHeight = if (isGrid) 14.sp else 16.sp,
+                        lineHeight = if (isGrid) 13.5.sp else 16.sp,
                         color = snippetTextColor,
-                        maxLines = if (isGrid) 5 else 2,
+                        maxLines = if (isGrid) 3 else 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = if (isGrid) Modifier.weight(1f, fill = true) else Modifier.fillMaxWidth()
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(if (isGrid) 4.dp else if (isCompact) 4.dp else 7.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("note_origin_folder_${note.id}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Folder,
+                        contentDescription = null,
+                        modifier = Modifier.size(if (isGrid) 10.dp else if (isCompact) 11.dp else 12.dp),
+                        tint = snippetTextColor
+                    )
+                    Text(
+                        text = originFolderName,
+                        fontSize = if (isGrid) 10.sp else if (isCompact) 10.5.sp else 11.sp,
+                        lineHeight = if (isGrid) 12.sp else 14.sp,
+                        color = snippetTextColor,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
