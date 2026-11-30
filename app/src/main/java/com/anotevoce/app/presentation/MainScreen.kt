@@ -64,11 +64,32 @@ import com.anotevoce.app.domain.search.NoteSearchIndex
 import com.anotevoce.app.presentation.theme.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+@Composable
+internal fun <T> collectStateWhileActive(
+    flow: Flow<T>,
+    active: Boolean,
+    initial: T,
+    onEmission: ((T) -> Unit)? = null
+): State<T> {
+    val state = remember { mutableStateOf(initial) }
+    val currentOnEmission by rememberUpdatedState(onEmission)
+    LaunchedEffect(flow, active) {
+        if (active) {
+            flow.collect { value ->
+                state.value = value
+                currentOnEmission?.invoke(value)
+            }
+        }
+    }
+    return state
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,13 +128,20 @@ fun MainScreen(
     val salviaPainter = painterResource(id = R.drawable.papel_salvia)
     val terracotaPainter = painterResource(id = R.drawable.papel_terracota)
 
-    val getPaperPainter: (PaperTone) -> Painter? = { tone ->
-        when (tone) {
-            PaperTone.BOTANICO_FLORAL -> floralPainter
-            PaperTone.LUA_NUVENS -> luaPainter
-            PaperTone.SALVIA_BOTANICA -> salviaPainter
-            PaperTone.AREIA_TERRACOTA -> terracotaPainter
-            else -> null
+    val getPaperPainter: (PaperTone) -> Painter? = remember(
+        floralPainter,
+        luaPainter,
+        salviaPainter,
+        terracotaPainter
+    ) {
+        { tone ->
+            when (tone) {
+                PaperTone.BOTANICO_FLORAL -> floralPainter
+                PaperTone.LUA_NUVENS -> luaPainter
+                PaperTone.SALVIA_BOTANICA -> salviaPainter
+                PaperTone.AREIA_TERRACOTA -> terracotaPainter
+                else -> null
+            }
         }
     }
 
@@ -134,14 +162,52 @@ fun MainScreen(
         }
     }
 
-    val folders by app.notesRepository.getActiveFolders().collectAsState(initial = emptyList())
-    val deletedFolders by app.notesRepository.getDeletedFolders().collectAsState(initial = emptyList())
-    val allActiveNotes by app.notesRepository.getAllActiveNotes().collectAsState(initial = emptyList())
-    val deletedNotes by app.notesRepository.getDeletedNotes().collectAsState(initial = emptyList())
-    val recoverableDrafts by app.notesRepository.observeRecoverableDrafts().collectAsState(initial = emptyList())
     val isEditorVisible = editingNoteId != null || isCreatingNewNote
-    val pendingRecoveryDrafts = remember(recoverableDrafts, isEditorVisible) {
-        if (isEditorVisible) emptyList() else recoverableDrafts
+    val shouldCollectFolders = !isEditorVisible || showShareFolderPickerDialog
+
+    val activeFoldersFlow = remember(app) { app.notesRepository.getActiveFolders() }
+    val deletedFoldersFlow = remember(app) { app.notesRepository.getDeletedFolders() }
+    val activeNotesFlow = remember(app) { app.notesRepository.getAllActiveNotes() }
+    val deletedNotesFlow = remember(app) { app.notesRepository.getDeletedNotes() }
+    val recoverableDraftsFlow = remember(app) { app.notesRepository.observeRecoverableDrafts() }
+    val viewModeFlow = remember(app) { app.userPreferencesRepository.viewMode }
+    val themeFlow = remember(app) { app.userPreferencesRepository.theme }
+
+    var isRecoverySnapshotFresh by remember { mutableStateOf(true) }
+    LaunchedEffect(isEditorVisible) {
+        if (isEditorVisible) {
+            isRecoverySnapshotFresh = false
+        }
+    }
+
+    val folders by collectStateWhileActive(
+        flow = activeFoldersFlow,
+        active = shouldCollectFolders,
+        initial = emptyList()
+    )
+    val deletedFolders by collectStateWhileActive(
+        flow = deletedFoldersFlow,
+        active = !isEditorVisible,
+        initial = emptyList()
+    )
+    val allActiveNotes by collectStateWhileActive(
+        flow = activeNotesFlow,
+        active = !isEditorVisible,
+        initial = emptyList()
+    )
+    val deletedNotes by collectStateWhileActive(
+        flow = deletedNotesFlow,
+        active = !isEditorVisible,
+        initial = emptyList()
+    )
+    val recoverableDrafts by collectStateWhileActive(
+        flow = recoverableDraftsFlow,
+        active = !isEditorVisible,
+        initial = emptyList(),
+        onEmission = { isRecoverySnapshotFresh = true }
+    )
+    val pendingRecoveryDrafts = remember(recoverableDrafts, isEditorVisible, isRecoverySnapshotFresh) {
+        if (isEditorVisible || !isRecoverySnapshotFresh) emptyList() else recoverableDrafts
     }
     val activeRecoveryDialogItem = remember(pendingRecoveryDrafts, snoozedRecoveryDraftIds) {
         pendingRecoveryDrafts.firstOrNull { it.checkpoint.draftId !in snoozedRecoveryDraftIds }
@@ -155,8 +221,16 @@ fun MainScreen(
     val activeFoldersById = remember(folders) {
         folders.associateBy { it.id }
     }
-    val viewMode by app.userPreferencesRepository.viewMode.collectAsState(initial = "list")
-    val currentTheme by app.userPreferencesRepository.theme.collectAsState(initial = "day")
+    val viewMode by collectStateWhileActive(
+        flow = viewModeFlow,
+        active = !isEditorVisible,
+        initial = "list"
+    )
+    val currentTheme by collectStateWhileActive(
+        flow = themeFlow,
+        active = !isEditorVisible,
+        initial = "day"
+    )
 
     val visibleFolders = remember(folders, drawerFolderQuery) {
         AppSearch.searchActiveFolders(folders, drawerFolderQuery)
@@ -200,17 +274,22 @@ fun MainScreen(
 
     val isNoteSearchActive = isSearchOpen && activeView != "trash" && searchQuery.isNotBlank()
 
-    // Índice em memória pré-normalizado para notas ativas, reaproveitando cache incrementalmente
+    // Índice em memória pré-normalizado para notas ativas, mantido inativo enquanto editor estiver aberto ou pesquisa fechada
     val noteSearchIndex by produceState(
         initialValue = NoteSearchIndex(emptyList(), emptyMap()),
-        allActiveNotes
+        allActiveNotes,
+        isEditorVisible,
+        isSearchOpen,
+        activeView
     ) {
-        value = withContext(Dispatchers.Default) {
-            AppSearch.buildNoteSearchIndex(allActiveNotes, value.cacheById)
+        if (!isEditorVisible && isSearchOpen && activeView != "trash") {
+            value = withContext(Dispatchers.Default) {
+                AppSearch.buildNoteSearchIndex(allActiveNotes, value.cacheById)
+            }
         }
     }
 
-    // Lista de Notas Filtradas: busca global em todas as notas ativas via AppSearch com debounce
+    // Lista de Notas Filtradas: busca global em todas as notas ativas via AppSearch com debounce (suspensa com editor aberto)
     val filteredNotes by produceState(
         initialValue = notes,
         notes,
@@ -218,8 +297,13 @@ fun MainScreen(
         noteSearchIndex,
         isSearchOpen,
         searchQuery,
-        activeView
+        activeView,
+        isEditorVisible
     ) {
+        if (isEditorVisible) {
+            isSearchFiltering = false
+            return@produceState
+        }
         if (!isSearchOpen || activeView == "trash" || searchQuery.isBlank()) {
             isSearchFiltering = false
             value = notes
@@ -1226,7 +1310,7 @@ fun MainScreen(
                                 text = when {
                                     activeView == "pinned" -> "Fixadas"
                                     activeView == "trash" -> "Apagados"
-                                    activeFolderId != null -> folders.find { it.id == activeFolderId }?.name ?: "Pasta"
+                                    activeFolderId != null -> activeFoldersById[activeFolderId]?.name ?: "Pasta"
                                     else -> "Todas no meu phone"
                                 },
                                 fontWeight = FontWeight.Bold,
