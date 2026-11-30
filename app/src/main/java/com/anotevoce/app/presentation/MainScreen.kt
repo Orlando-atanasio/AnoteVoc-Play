@@ -2519,9 +2519,9 @@ fun ProScreen(onBack: () -> Unit) {
             Text("UM FUTURO COM MAIS POSSIBILIDADES", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = LightMuted)
 
             val features = listOf(
-                Pair("Ferramentas criativas", "Desenhos e marcações para deixar suas notas mais expressivas."),
-                Pair("Organização avançada", "Subpastas, etiquetas, filtros e consultas salvas para coleções maiores."),
-                Pair("Suas nuvens, suas escolhas", "Opções de backup e sincronização conectadas às contas que você escolher.")
+                Pair("Ferramentas criativas", "Recursos futuros de desenho e marcação para deixar suas notas ainda mais expressivas."),
+                Pair("Organização avançada", "Novas possibilidades de organização, como subpastas, etiquetas, filtros e consultas salvas."),
+                Pair("Suas nuvens, suas escolhas", "Opções futuras de backup e sincronização usando as contas e os serviços que você escolher.")
             )
 
             features.forEach { (title, desc) ->
@@ -2541,7 +2541,7 @@ fun ProScreen(onBack: () -> Unit) {
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 Text(
-                    text = "O modelo planejado é uma compra única, vitalícia — sem mensalidade ou anuidade. Quem escolher o Pro terá acesso aos recursos e às futuras versões principais sem novas cobranças. Esta página é apenas informativa; não há cobrança ativa na versão 1.0.",
+                    text = "O modelo planejado é uma compra única, vitalícia — sem mensalidade ou anuidade. A proposta é oferecer acesso aos recursos Pro incluídos na oferta, com atualizações gratuitas desses benefícios. Esta página é apenas informativa; não há cobrança ativa na versão 1.0.",
                     fontSize = 11.5.sp,
                     color = LightMuted,
                     lineHeight = 16.sp,
