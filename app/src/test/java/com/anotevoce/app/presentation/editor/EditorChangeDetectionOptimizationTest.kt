@@ -26,6 +26,7 @@ import com.anotevoce.app.domain.model.PaperTone
 import com.anotevoce.app.domain.repository.NotesRepository
 import com.anotevoce.app.presentation.EditorEditableSnapshot
 import com.anotevoce.app.presentation.EditorPersistenceStatusText
+import com.anotevoce.app.presentation.PersistedContentCache
 import com.anotevoce.app.presentation.TaskItem
 import com.anotevoce.app.presentation.serializeChecklistContent
 import kotlinx.coroutines.CompletableDeferred
@@ -247,19 +248,26 @@ class EditorChangeDetectionOptimizationTest {
             delay(20L)
             assertEquals(3, harness.notificationsSent.get())
 
+            // Editar texto de item existente
+            Snapshot.withMutableSnapshot {
+                harness.checklistItems[0] = harness.checklistItems[0].copy(text = "Item A editado")
+            }
+            delay(20L)
+            assertEquals(4, harness.notificationsSent.get())
+
             // Marcar Item A como concluído
             Snapshot.withMutableSnapshot {
                 harness.checklistItems[0] = harness.checklistItems[0].copy(isDone = true)
             }
             delay(20L)
-            assertEquals(4, harness.notificationsSent.get())
+            assertEquals(5, harness.notificationsSent.get())
 
             // Desmarcar Item A
             Snapshot.withMutableSnapshot {
                 harness.checklistItems[0] = harness.checklistItems[0].copy(isDone = false)
             }
             delay(20L)
-            assertEquals(5, harness.notificationsSent.get())
+            assertEquals(6, harness.notificationsSent.get())
 
             // Reordenar itens (B antes de A)
             Snapshot.withMutableSnapshot {
@@ -267,14 +275,14 @@ class EditorChangeDetectionOptimizationTest {
                 harness.checklistItems.add(first)
             }
             delay(20L)
-            assertEquals(6, harness.notificationsSent.get())
+            assertEquals(7, harness.notificationsSent.get())
 
             // Remover Item A
             Snapshot.withMutableSnapshot {
                 harness.checklistItems.removeAll { it.id == "a" }
             }
             delay(20L)
-            assertEquals(7, harness.notificationsSent.get())
+            assertEquals(8, harness.notificationsSent.get())
 
             // 4. Estilo e metadados persistíveis com immediate = true (sem notificação duplicada do snapshotFlow)
             Snapshot.withMutableSnapshot {
@@ -286,7 +294,7 @@ class EditorChangeDetectionOptimizationTest {
                 harness.notifySessionChanged(immediate = true)
             }
             delay(150L)
-            assertEquals(8, harness.notificationsSent.get())
+            assertEquals(9, harness.notificationsSent.get())
 
             val savedNotes = repository.getAllNotesList()
             assertEquals(1, savedNotes.size)
@@ -412,6 +420,68 @@ class EditorChangeDetectionOptimizationTest {
 
         assertEquals(6, childReads)
         assertEquals(1, parentRecompositions)
+
+        // Incrementos apenas de revisão/checkpoint sem troca de status não recompõem o pai nem reemitem status
+        statusFlow.value = statusFlow.value.copy(latestRevision = 99L, checkpointedRevision = 98L)
+        ShadowLooper.idleMainLooper()
+        assertEquals(1, parentRecompositions)
+    }
+
+    @Test
+    fun persistedContentCache_skipsChecklistReserializationWhenOnlyTitleOrMetadataChanges() {
+        val cache = PersistedContentCache()
+        val serializeCount = AtomicInteger(0)
+        val items = List(200) { idx -> TaskItem(id = "id-$idx", text = "Tarefa $idx", isDone = idx % 2 == 0) }
+        val base = EditorEditableSnapshot(
+            title = "Checklist Grande",
+            plainText = "Resumo",
+            isChecklistMode = true,
+            checklistItems = items,
+            paperTone = PaperTone.MINIMALIST_PRO,
+            paperPattern = PaperPattern.LINHAS,
+            fontSize = FontSize.NORMAL,
+            isPinned = false,
+            folderId = null
+        )
+
+        val first = cache.resolve(base) {
+            serializeCount.incrementAndGet()
+            it.toPersistedContent()
+        }
+        assertEquals(1, serializeCount.get())
+
+        // Alterar título, papel, pauta, fonte, fixação e pasta NÃO deve resserializar o checklist
+        listOf(
+            base.copy(title = "Novo Título"),
+            base.copy(paperTone = PaperTone.TECH_DARK),
+            base.copy(paperPattern = PaperPattern.PONTILHADO),
+            base.copy(fontSize = FontSize.GRANDE),
+            base.copy(isPinned = true),
+            base.copy(folderId = "folder-x")
+        ).forEach { metaOnlyChange ->
+            val resolved = cache.resolve(metaOnlyChange) {
+                serializeCount.incrementAndGet()
+                it.toPersistedContent()
+            }
+            assertEquals(first, resolved)
+        }
+        assertEquals(1, serializeCount.get())
+
+        // Alterar item de checklist ou texto acima DEVE resserializar exatamente uma vez por alteração
+        val updatedItems = items.toMutableList().apply { this[0] = this[0].copy(isDone = false) }
+        val second = cache.resolve(base.copy(checklistItems = updatedItems)) {
+            serializeCount.incrementAndGet()
+            it.toPersistedContent()
+        }
+        assertEquals(2, serializeCount.get())
+        assertNotEquals(first, second)
+
+        val third = cache.resolve(base.copy(checklistItems = updatedItems, plainText = "Resumo 2")) {
+            serializeCount.incrementAndGet()
+            it.toPersistedContent()
+        }
+        assertEquals(3, serializeCount.get())
+        assertTrue(third.startsWith("Resumo 2\n\n"))
     }
 
     @Test

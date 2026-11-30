@@ -198,10 +198,11 @@ class MarkdownVisualTransformation : VisualTransformation {
     }
 }
 
+@Immutable
 data class TaskItem(
     val id: String = UUID.randomUUID().toString(),
-    var text: String = "",
-    var isDone: Boolean = false
+    val text: String = "",
+    val isDone: Boolean = false
 )
 
 internal fun serializeChecklistContent(textAboveRaw: String, items: List<TaskItem>): String {
@@ -236,15 +237,44 @@ internal data class EditorEditableSnapshot(
         if (isChecklistMode) serializeChecklistContent(plainText, checklistItems) else plainText
 }
 
+internal class PersistedContentCache {
+    private var cachedIsChecklistMode: Boolean? = null
+    private var cachedPlainText: String? = null
+    private var cachedChecklistItems: List<TaskItem>? = null
+    private var cachedContent: String = ""
+
+    fun resolve(
+        snapshot: EditorEditableSnapshot,
+        serializer: (EditorEditableSnapshot) -> String = { it.toPersistedContent() }
+    ): String {
+        if (cachedIsChecklistMode == snapshot.isChecklistMode &&
+            cachedPlainText == snapshot.plainText &&
+            cachedChecklistItems == snapshot.checklistItems
+        ) {
+            return cachedContent
+        }
+        val computed = serializer(snapshot)
+        cachedIsChecklistMode = snapshot.isChecklistMode
+        cachedPlainText = snapshot.plainText
+        cachedChecklistItems = snapshot.checklistItems
+        cachedContent = computed
+        return computed
+    }
+}
+
 @Composable
 internal fun EditorPersistenceStatusText(
     sessionStateFlow: StateFlow<EditorSessionState>,
     mutedTextColor: Color
 ) {
-    val sessionState by sessionStateFlow.collectAsState()
+    val status by remember(sessionStateFlow) {
+        sessionStateFlow
+            .map { it.status }
+            .distinctUntilChanged()
+    }.collectAsState(initial = sessionStateFlow.value.status)
     val statusLabel: String
     val statusColor: Color
-    when (sessionState.status) {
+    when (status) {
         is EditorPersistenceStatus.Pending,
         is EditorPersistenceStatus.Saving,
         is EditorPersistenceStatus.Closing -> {
@@ -394,8 +424,10 @@ fun EditorScreen(
             contentValue.text.isBlank() &&
             (!isChecklistMode || checklistItems.all { it.text.isBlank() })
 
+    val persistedContentCache = remember { PersistedContentCache() }
+
     fun currentSerializedContent(): String =
-        if (isChecklistMode) serializeChecklist() else contentValue.text
+        persistedContentCache.resolve(captureEditableSnapshot())
 
     var baselineSnapshot by remember { mutableStateOf<EditorEditableSnapshot?>(null) }
 
@@ -409,7 +441,7 @@ fun EditorScreen(
         editorViewModel.onDraftChanged(
             sessionNonce = sessionNonce,
             title = snapshot.title,
-            content = snapshot.toPersistedContent(),
+            content = persistedContentCache.resolve(snapshot),
             folderId = snapshot.folderId,
             paperTone = snapshot.paperTone,
             paperPattern = snapshot.paperPattern,
@@ -1045,8 +1077,8 @@ fun EditorScreen(
                         Spacer(modifier = Modifier.height(8.dp))
                     }
                     // Modo Checklist Inteligente com reordenação ao concluir
-                    val pendingItems = checklistItems.filter { !it.isDone }
-                    val doneItems = checklistItems.filter { it.isDone }
+                    val pendingItems by remember { derivedStateOf { checklistItems.filter { !it.isDone } } }
+                    val doneItems by remember { derivedStateOf { checklistItems.filter { it.isDone } } }
 
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         // Itens Pendentes — caixa quadrada (☐), cursor piscando com foco automático, sem texto placeholder, Enter cria próximo item
