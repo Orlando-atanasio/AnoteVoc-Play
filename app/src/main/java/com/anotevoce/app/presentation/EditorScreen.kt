@@ -59,12 +59,17 @@ import com.anotevoce.app.R
 import com.anotevoce.app.domain.model.*
 import com.anotevoce.app.presentation.editor.CloseFlushResult
 import com.anotevoce.app.presentation.editor.EditorPersistenceStatus
+import com.anotevoce.app.presentation.editor.EditorSessionState
 import com.anotevoce.app.presentation.editor.NoteEditorViewModel
 import com.anotevoce.app.presentation.theme.*
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.UUID
 
 // Transformação visual em tempo real para Markdown com OffsetMapping real (oculta delimitadores sem quebrar cursor)
+@Immutable
 class MarkdownVisualTransformation : VisualTransformation {
     private data class StyledSpan(
         val fullStart: Int,
@@ -74,23 +79,56 @@ class MarkdownVisualTransformation : VisualTransformation {
         val style: SpanStyle
     )
 
+    companion object {
+        val SHARED: MarkdownVisualTransformation = MarkdownVisualTransformation()
+
+        private val BOLD_REGEX = Regex("""\*\*([^*\n]+)\*\*""")
+        private val ITALIC_REGEX = Regex("""(?<!\*)\*([^*\n]+)\*(?!\*)""")
+        private val UNDERLINE_REGEX = Regex("""<u>([^<\n]+)</u>""")
+        private val STRIKETHROUGH_REGEX = Regex("""~~([^~\n]+)~~""")
+
+        private val BOLD_STYLE = SpanStyle(fontWeight = FontWeight.Bold)
+        private val ITALIC_STYLE = SpanStyle(fontStyle = FontStyle.Italic)
+        private val UNDERLINE_STYLE = SpanStyle(textDecoration = TextDecoration.Underline)
+        private val STRIKETHROUGH_STYLE = SpanStyle(textDecoration = TextDecoration.LineThrough)
+    }
+
+    override fun equals(other: Any?): Boolean = other is MarkdownVisualTransformation
+
+    override fun hashCode(): Int = javaClass.hashCode()
+
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
         if (raw.isEmpty()) return TransformedText(text, OffsetMapping.Identity)
 
+        val hasAsterisk = raw.indexOf('*') >= 0
+        val hasUnderlineCandidate = raw.contains("<u>")
+        val hasStrikeCandidate = raw.contains("~~")
+        if (!hasAsterisk && !hasUnderlineCandidate && !hasStrikeCandidate) {
+            return TransformedText(text, OffsetMapping.Identity)
+        }
+
         val candidates = mutableListOf<StyledSpan>()
 
-        Regex("""\*\*([^*\n]+)\*\*""").findAll(raw).forEach { m ->
-            candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 2, m.range.last - 1, SpanStyle(fontWeight = FontWeight.Bold)))
+        if (hasAsterisk) {
+            if (raw.contains("**")) {
+                BOLD_REGEX.findAll(raw).forEach { m ->
+                    candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 2, m.range.last - 1, BOLD_STYLE))
+                }
+            }
+            ITALIC_REGEX.findAll(raw).forEach { m ->
+                candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 1, m.range.last, ITALIC_STYLE))
+            }
         }
-        Regex("""(?<!\*)\*([^*\n]+)\*(?!\*)""").findAll(raw).forEach { m ->
-            candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 1, m.range.last, SpanStyle(fontStyle = FontStyle.Italic)))
+        if (hasUnderlineCandidate) {
+            UNDERLINE_REGEX.findAll(raw).forEach { m ->
+                candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 3, m.range.last - 3, UNDERLINE_STYLE))
+            }
         }
-        Regex("""<u>([^<\n]+)</u>""").findAll(raw).forEach { m ->
-            candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 3, m.range.last - 3, SpanStyle(textDecoration = TextDecoration.Underline)))
-        }
-        Regex("""~~([^~\n]+)~~""").findAll(raw).forEach { m ->
-            candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 2, m.range.last - 1, SpanStyle(textDecoration = TextDecoration.LineThrough)))
+        if (hasStrikeCandidate) {
+            STRIKETHROUGH_REGEX.findAll(raw).forEach { m ->
+                candidates.add(StyledSpan(m.range.first, m.range.last + 1, m.range.first + 2, m.range.last - 1, STRIKETHROUGH_STYLE))
+            }
         }
 
         // Seleciona spans sem sobreposição
@@ -166,6 +204,74 @@ data class TaskItem(
     var isDone: Boolean = false
 )
 
+internal fun serializeChecklistContent(textAboveRaw: String, items: List<TaskItem>): String {
+    val checkStr = items.joinToString("\n") { item ->
+        if (item.isDone) "[x] ${item.text}" else "[ ] ${item.text}"
+    }
+    val textAbove = textAboveRaw.trimEnd()
+    return if (textAbove.isNotBlank()) {
+        "$textAbove\n\n$checkStr"
+    } else {
+        checkStr
+    }
+}
+
+internal data class EditorEditableSnapshot(
+    val title: String,
+    val plainText: String,
+    val isChecklistMode: Boolean,
+    val checklistItems: List<TaskItem>,
+    val paperTone: PaperTone,
+    val paperPattern: PaperPattern,
+    val fontSize: FontSize,
+    val isPinned: Boolean,
+    val folderId: String?
+) {
+    fun isEffectivelyEmpty(): Boolean =
+        title.isBlank() &&
+            plainText.isBlank() &&
+            (!isChecklistMode || checklistItems.all { it.text.isBlank() })
+
+    fun toPersistedContent(): String =
+        if (isChecklistMode) serializeChecklistContent(plainText, checklistItems) else plainText
+}
+
+@Composable
+internal fun EditorPersistenceStatusText(
+    sessionStateFlow: StateFlow<EditorSessionState>,
+    mutedTextColor: Color
+) {
+    val sessionState by sessionStateFlow.collectAsState()
+    val statusLabel: String
+    val statusColor: Color
+    when (sessionState.status) {
+        is EditorPersistenceStatus.Pending,
+        is EditorPersistenceStatus.Saving,
+        is EditorPersistenceStatus.Closing -> {
+            statusLabel = "Salvando..."
+            statusColor = mutedTextColor
+        }
+        is EditorPersistenceStatus.Error -> {
+            statusLabel = "Erro ao salvar"
+            statusColor = MaterialTheme.colorScheme.error
+        }
+        is EditorPersistenceStatus.Trashed -> {
+            statusLabel = "Movida para apagados"
+            statusColor = mutedTextColor
+        }
+        is EditorPersistenceStatus.Idle,
+        is EditorPersistenceStatus.Saved -> {
+            statusLabel = "Salvo"
+            statusColor = mutedTextColor
+        }
+    }
+    Text(
+        text = statusLabel,
+        fontSize = 11.sp,
+        color = statusColor
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorScreen(
@@ -187,7 +293,6 @@ fun EditorScreen(
             NoteEditorViewModel.factory(app.notesRepository, app.persistenceScope)
         }
     )
-    val sessionState by editorViewModel.sessionState.collectAsState()
 
     var noteLoaded by remember { mutableStateOf(false) }
 
@@ -219,6 +324,7 @@ fun EditorScreen(
     var pendingFocusItemId by remember { mutableStateOf<String?>(null) }
     val itemFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val scrollState = rememberScrollState()
+    val markdownVisualTransformation = remember { MarkdownVisualTransformation.SHARED }
 
     // Formatação pendente quando o usuário clica B/I/U/S sem texto selecionado
     var pendingBold by remember { mutableStateOf(false) }
@@ -261,21 +367,27 @@ fun EditorScreen(
         return false
     }
 
-    fun serializeChecklist(): String {
-        val checkStr = checklistItems.joinToString("\n") { item ->
-            if (item.isDone) "[x] ${item.text}" else "[ ] ${item.text}"
-        }
-        val textAbove = contentValue.text.trimEnd()
-        return if (textAbove.isNotBlank()) {
-            "$textAbove\n\n$checkStr"
-        } else {
-            checkStr
-        }
-    }
+    fun serializeChecklist(): String = serializeChecklistContent(contentValue.text, checklistItems)
 
     // Pilhas para Undo / Redo
     val undoStack = remember { mutableStateListOf<TextFieldValue>() }
     val redoStack = remember { mutableStateListOf<TextFieldValue>() }
+
+    // Apenas o texto bruto (ignora mudanças exclusivas de cursor/seleção no snapshotFlow)
+    val plainContentText by remember { derivedStateOf { contentValue.text } }
+
+    fun captureEditableSnapshot(plainText: String = contentValue.text): EditorEditableSnapshot =
+        EditorEditableSnapshot(
+            title = title,
+            plainText = plainText,
+            isChecklistMode = isChecklistMode,
+            checklistItems = if (isChecklistMode) checklistItems.toList() else emptyList(),
+            paperTone = paperTone,
+            paperPattern = paperPattern,
+            fontSize = fontSize,
+            isPinned = isPinned,
+            folderId = noteFolderId
+        )
 
     fun isNoteEffectivelyEmpty(): Boolean =
         title.isBlank() &&
@@ -285,34 +397,26 @@ fun EditorScreen(
     fun currentSerializedContent(): String =
         if (isChecklistMode) serializeChecklist() else contentValue.text
 
-    fun draftFingerprint(
-        t: String = title,
-        c: String = currentSerializedContent(),
-        pt: PaperTone = paperTone,
-        pp: PaperPattern = paperPattern,
-        fs: FontSize = fontSize,
-        pin: Boolean = isPinned,
-        fid: String? = noteFolderId
-    ): String = listOf(t, c, pt.id, pp.id, fs.id, pin.toString(), fid.orEmpty()).joinToString("\u0000")
+    var baselineSnapshot by remember { mutableStateOf<EditorEditableSnapshot?>(null) }
 
-    var baselineFingerprint by remember { mutableStateOf<String?>(null) }
-
-    fun notifySessionChanged(immediate: Boolean = false) {
+    fun notifySessionChanged(
+        immediate: Boolean = false,
+        snapshot: EditorEditableSnapshot = captureEditableSnapshot()
+    ) {
         if (!noteLoaded) return
-        val content = currentSerializedContent()
-        baselineFingerprint = draftFingerprint(c = content)
+        baselineSnapshot = snapshot
         closeErrorRetried = false
         editorViewModel.onDraftChanged(
             sessionNonce = sessionNonce,
-            title = title,
-            content = content,
-            folderId = noteFolderId,
-            paperTone = paperTone,
-            paperPattern = paperPattern,
-            fontSize = fontSize,
-            isPinned = isPinned,
+            title = snapshot.title,
+            content = snapshot.toPersistedContent(),
+            folderId = snapshot.folderId,
+            paperTone = snapshot.paperTone,
+            paperPattern = snapshot.paperPattern,
+            fontSize = snapshot.fontSize,
+            isPinned = snapshot.isPinned,
             createdAt = createdAt,
-            isEffectivelyEmpty = isNoteEffectivelyEmpty(),
+            isEffectivelyEmpty = snapshot.isEffectivelyEmpty(),
             immediate = immediate
         )
     }
@@ -338,24 +442,12 @@ fun EditorScreen(
                 isPinned = existing.isPinned
                 createdAt = existing.createdAt
                 isChecklistMode = parseChecklist(existing.content)
-                baselineFingerprint = draftFingerprint(
-                    t = existing.title,
-                    c = if (isChecklistMode) serializeChecklist() else existing.content,
-                    pt = existing.paperTone,
-                    pp = existing.paperPattern,
-                    fs = existing.fontSize,
-                    pin = existing.isPinned,
-                    fid = existing.folderId
-                )
+                baselineSnapshot = captureEditableSnapshot()
             } else {
                 if (initialContent.isNotBlank()) {
                     isChecklistMode = parseChecklist(initialContent)
                 }
-                if (hasInitialSharedContent) {
-                    baselineFingerprint = null
-                } else {
-                    baselineFingerprint = draftFingerprint()
-                }
+                baselineSnapshot = if (hasInitialSharedContent) null else captureEditableSnapshot()
             }
             noteLoaded = true
         }
@@ -370,12 +462,15 @@ fun EditorScreen(
         }
     }
 
-    // Coordenação de autosave com debounce e controle de revisões na sessão
-    val currentFingerprint = if (noteLoaded) draftFingerprint() else null
-    LaunchedEffect(noteLoaded, currentFingerprint) {
-        if (!noteLoaded || currentFingerprint == null) return@LaunchedEffect
-        if (currentFingerprint != baselineFingerprint) {
-            notifySessionChanged(immediate = false)
+    // Coordenação de autosave fora da composição, observando somente estados editáveis persistíveis
+    LaunchedEffect(sessionNonce, noteLoaded) {
+        if (!noteLoaded) return@LaunchedEffect
+        snapshotFlow {
+            captureEditableSnapshot(plainText = plainContentText)
+        }.collect { currentSnapshot ->
+            if (currentSnapshot != baselineSnapshot) {
+                notifySessionChanged(immediate = false, snapshot = currentSnapshot)
+            }
         }
     }
 
@@ -601,33 +696,9 @@ fun EditorScreen(
                                 Spacer(modifier = Modifier.width(2.dp))
                                 Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = textColor, modifier = Modifier.size(16.dp))
                             }
-                            val statusLabel: String
-                            val statusColor: Color
-                            when (sessionState.status) {
-                                is EditorPersistenceStatus.Pending,
-                                is EditorPersistenceStatus.Saving,
-                                is EditorPersistenceStatus.Closing -> {
-                                    statusLabel = "Salvando..."
-                                    statusColor = mutedTextColor
-                                }
-                                is EditorPersistenceStatus.Error -> {
-                                    statusLabel = "Erro ao salvar"
-                                    statusColor = MaterialTheme.colorScheme.error
-                                }
-                                is EditorPersistenceStatus.Trashed -> {
-                                    statusLabel = "Movida para apagados"
-                                    statusColor = mutedTextColor
-                                }
-                                is EditorPersistenceStatus.Idle,
-                                is EditorPersistenceStatus.Saved -> {
-                                    statusLabel = "Salvo"
-                                    statusColor = mutedTextColor
-                                }
-                            }
-                            Text(
-                                text = statusLabel,
-                                fontSize = 11.sp,
-                                color = statusColor
+                            EditorPersistenceStatusText(
+                                sessionStateFlow = editorViewModel.sessionState,
+                                mutedTextColor = mutedTextColor
                             )
                         }
                     },
@@ -729,20 +800,27 @@ fun EditorScreen(
                                         notifySessionChanged(immediate = true)
                                     }
                                 )
-                                if (recoveryDraftId != null && sessionState.isNewNote) {
-                                    DropdownMenuItem(
-                                        text = { Text("Descartar rascunho", color = MaterialTheme.colorScheme.error) },
-                                        leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
-                                        onClick = {
-                                            showMenu = false
-                                            if (!isExiting) {
-                                                isExiting = true
-                                                editorViewModel.discardCurrentDraft(sessionNonce) {
-                                                    onClose()
+                                if (recoveryDraftId != null) {
+                                    val isNewRecoveredNote by remember(editorViewModel) {
+                                        editorViewModel.sessionState
+                                            .map { it.isNewNote }
+                                            .distinctUntilChanged()
+                                    }.collectAsState(initial = true)
+                                    if (isNewRecoveredNote) {
+                                        DropdownMenuItem(
+                                            text = { Text("Descartar rascunho", color = MaterialTheme.colorScheme.error) },
+                                            leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                                            onClick = {
+                                                showMenu = false
+                                                if (!isExiting) {
+                                                    isExiting = true
+                                                    editorViewModel.discardCurrentDraft(sessionNonce) {
+                                                        onClose()
+                                                    }
                                                 }
                                             }
-                                        }
-                                    )
+                                        )
+                                    }
                                 }
                                 DropdownMenuItem(
                                     text = { Text("Mover para apagados", color = MaterialTheme.colorScheme.error) },
@@ -958,7 +1036,7 @@ fun EditorScreen(
                                 lineHeight = (fontSize.spSize * 1.5f).sp,
                                 color = textColor
                             ),
-                            visualTransformation = MarkdownVisualTransformation(),
+                            visualTransformation = markdownVisualTransformation,
                             cursorBrush = SolidColor(textColor),
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1045,7 +1123,7 @@ fun EditorScreen(
                                             fontSize = fontSize.spSize.sp,
                                             color = textColor
                                         ),
-                                        visualTransformation = MarkdownVisualTransformation(),
+                                        visualTransformation = markdownVisualTransformation,
                                         cursorBrush = SolidColor(textColor),
                                         modifier = Modifier.weight(1f).focusRequester(focusRequester)
                                         // Sem decorationBox: sem placeholder, só cursor piscando
@@ -1213,7 +1291,7 @@ fun EditorScreen(
                             }
                             contentValue = newValue
                         },
-                        visualTransformation = MarkdownVisualTransformation(),
+                        visualTransformation = markdownVisualTransformation,
                         textStyle = TextStyle(
                             fontSize = fontSize.spSize.sp,
                             lineHeight = (fontSize.spSize * 1.5f).sp,
