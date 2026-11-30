@@ -420,36 +420,122 @@ class NotesRepository(private val db: AppDatabase) {
     suspend fun getAllFoldersList(): List<Folder> = folderDao.getAllFoldersList().map { it.toDomain() }
     suspend fun getAllNotesList(): List<Note> = noteDao.getAllNotesList().map { it.toDomain() }
 
-    suspend fun restoreSnapshot(snapshot: com.anotevoce.app.backup.BackupSnapshot) {
-        db.withTransaction {
-            val existingFolders = folderDao.getAllFoldersList().associateBy { it.id }
-            val foldersToInsert = snapshot.folders.filter { f ->
-                val existing = existingFolders[f.id]
-                existing == null || f.updatedAt >= existing.updatedAt
-            }.map { f ->
-                FolderEntity(
-                    id = f.id,
-                    name = f.name,
-                    normalizedName = f.normalizedName,
-                    createdAt = f.createdAt,
-                    updatedAt = f.updatedAt,
-                    deletedAt = f.deletedAt
-                )
-            }
-            if (foldersToInsert.isNotEmpty()) {
-                folderDao.insertAll(foldersToInsert)
-            }
+    suspend fun getPendingDraftCheckpointCount(): Int {
+        return draftCheckpointDao.getAllCheckpointsList()
+            .map { it.toDomain() }
+            .count { !(it.isNewNote && it.isEffectivelyEmpty) }
+    }
 
-            val existingNotes = noteDao.getAllNotesList().associateBy { it.id }
-            val notesToInsert = snapshot.notes.filter { n ->
-                val existing = existingNotes[n.id]
-                existing == null || n.updatedAt >= existing.updatedAt
-            }.map { it.toEntity() }
+    suspend fun captureCurrentDatabaseSnapshot(
+        prefs: com.anotevoce.app.data.preferences.AppPreferencesSnapshot,
+        createdAt: Long = System.currentTimeMillis()
+    ): com.anotevoce.app.backup.BackupSnapshot {
+        return db.withTransaction {
+            val folders = folderDao.getAllFoldersList().map { it.toDomain() }
+            val notes = noteDao.getAllNotesList().map { it.toDomain() }
+            com.anotevoce.app.backup.BackupSnapshot(
+                notes = notes,
+                folders = folders,
+                theme = prefs.theme,
+                viewMode = prefs.viewMode,
+                defaultPaper = prefs.defaultPaper,
+                fontSize = prefs.fontSize,
+                createdAt = createdAt
+            )
+        }
+    }
 
-            if (notesToInsert.isNotEmpty()) {
-                noteDao.insertAll(notesToInsert)
+    suspend fun replaceDatabaseWithBackup(snapshot: com.anotevoce.app.backup.BackupSnapshot): Result<Unit> {
+        return try {
+            db.withTransaction {
+                noteDao.deleteAll()
+                folderDao.deleteAll()
+
+                val folderEntities = snapshot.folders.map { f ->
+                    FolderEntity(
+                        id = f.id,
+                        name = f.name,
+                        normalizedName = f.normalizedName,
+                        createdAt = f.createdAt,
+                        updatedAt = f.updatedAt,
+                        deletedAt = f.deletedAt
+                    )
+                }
+                if (folderEntities.isNotEmpty()) {
+                    folderEntities.chunked(500).forEach { chunk ->
+                        folderDao.insertAll(chunk)
+                    }
+                }
+
+                val noteEntities = snapshot.notes.map { it.toEntity() }
+                if (noteEntities.isNotEmpty()) {
+                    noteEntities.chunked(500).forEach { chunk ->
+                        noteDao.insertAll(chunk)
+                    }
+                }
+
+                val persistedFolders = folderDao.getAllFoldersList()
+                val persistedNotes = noteDao.getAllNotesList()
+                if (persistedFolders.size != snapshot.folders.size || persistedNotes.size != snapshot.notes.size) {
+                    throw IllegalStateException(
+                        "Contagem divergente após gravação: esperado ${snapshot.folders.size} pastas e ${snapshot.notes.size} notas, gravado ${persistedFolders.size} e ${persistedNotes.size}."
+                    )
+                }
+
+                val persistedNotesById = persistedNotes.associateBy { it.id }
+                snapshot.notes.forEach { expectedNote ->
+                    val actual = persistedNotesById[expectedNote.id]
+                        ?: throw IllegalStateException("Nota '${expectedNote.id}' ausente após gravação.")
+                    if (actual.title != expectedNote.title ||
+                        actual.content != expectedNote.content ||
+                        actual.folderId != expectedNote.folderId
+                    ) {
+                        throw IllegalStateException("Conteúdo divergente na nota '${expectedNote.id}' após gravação.")
+                    }
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun verifyDatabaseMatches(expected: com.anotevoce.app.backup.BackupSnapshot): Boolean {
+        return db.withTransaction {
+            val actualFolders = folderDao.getAllFoldersList()
+            val actualNotes = noteDao.getAllNotesList()
+            if (actualFolders.size != expected.folders.size || actualNotes.size != expected.notes.size) {
+                return@withTransaction false
+            }
+            val actualFolderMap = actualFolders.associateBy { it.id }
+            val foldersMatch = expected.folders.all { f ->
+                val actual = actualFolderMap[f.id] ?: return@all false
+                actual.name == f.name &&
+                    actual.normalizedName == f.normalizedName &&
+                    actual.deletedAt == f.deletedAt
+            }
+            if (!foldersMatch) return@withTransaction false
+
+            val actualNoteMap = actualNotes.associateBy { it.id }
+            expected.notes.all { n ->
+                val actual = actualNoteMap[n.id] ?: return@all false
+                actual.folderId == n.folderId &&
+                    actual.title == n.title &&
+                    actual.content == n.content &&
+                    actual.paperTone == n.paperTone.id &&
+                    actual.paperPattern == n.paperPattern.id &&
+                    actual.fontSize == n.fontSize.id &&
+                    actual.isPinned == n.isPinned &&
+                    actual.deletedAt == n.deletedAt &&
+                    actual.deletedWithFolder == n.deletedWithFolder
             }
         }
+    }
+
+    suspend fun restoreSnapshot(snapshot: com.anotevoce.app.backup.BackupSnapshot) {
+        replaceDatabaseWithBackup(snapshot).getOrThrow()
     }
 
     private fun FolderEntity.toDomain() = Folder(

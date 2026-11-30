@@ -41,4 +41,7 @@ interface FolderDao {
 
     @Query("DELETE FROM folder WHERE deleted_at IS NOT NULL")
     suspend fun clearDeletedFolders()
+
+    @Query("DELETE FROM folder")
+    suspend fun deleteAll()
 }

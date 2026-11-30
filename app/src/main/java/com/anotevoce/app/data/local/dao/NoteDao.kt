@@ -74,4 +74,7 @@ interface NoteDao {
 
     @Query("DELETE FROM note WHERE deleted_at IS NOT NULL")
     suspend fun clearTrash()
+
+    @Query("DELETE FROM note")
+    suspend fun deleteAll()
 }

@@ -8,9 +8,17 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "user_preferences")
+
+data class AppPreferencesSnapshot(
+    val theme: String,
+    val viewMode: String,
+    val defaultPaper: String,
+    val fontSize: String
+)
 
 class UserPreferencesRepository(private val context: Context) {
     companion object {
@@ -45,5 +53,28 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setHasLaunched(hasLaunched: Boolean) {
         context.dataStore.edit { it[KEY_HAS_LAUNCHED] = hasLaunched }
+    }
+
+    suspend fun readPreferencesSnapshot(): AppPreferencesSnapshot {
+        val prefs = context.dataStore.data.first()
+        return AppPreferencesSnapshot(
+            theme = prefs[KEY_THEME] ?: "day",
+            viewMode = prefs[KEY_VIEW_MODE] ?: "list",
+            defaultPaper = prefs[KEY_DEFAULT_PAPER] ?: "MINIMALIST_PRO",
+            fontSize = prefs[KEY_FONT_SIZE] ?: "normal"
+        )
+    }
+
+    suspend fun applyPreferencesSnapshot(snapshot: AppPreferencesSnapshot) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_THEME] = snapshot.theme
+            prefs[KEY_VIEW_MODE] = snapshot.viewMode
+            prefs[KEY_DEFAULT_PAPER] = snapshot.defaultPaper
+            prefs[KEY_FONT_SIZE] = snapshot.fontSize
+        }
+        val persisted = readPreferencesSnapshot()
+        if (persisted != snapshot) {
+            throw IllegalStateException("Falha ao confirmar a gravação atômica das preferências restauradas.")
+        }
     }
 }

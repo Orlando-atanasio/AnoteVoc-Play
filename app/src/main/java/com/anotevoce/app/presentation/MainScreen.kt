@@ -52,12 +52,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anotevoce.app.AnoteVoceApp
 import com.anotevoce.app.R
+import com.anotevoce.app.backup.BackupEnvelopeInspection
+import com.anotevoce.app.backup.BackupFileStorageHelper
 import com.anotevoce.app.backup.BackupManager
-import com.anotevoce.app.backup.BackupSnapshot
+import com.anotevoce.app.backup.BackupValidationException
+import com.anotevoce.app.backup.RestoreStage
+import com.anotevoce.app.backup.SafeRestoreResult
 import com.anotevoce.app.domain.model.*
 import com.anotevoce.app.presentation.theme.*
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -106,6 +109,20 @@ fun MainScreen(
             PaperTone.SALVIA_BOTANICA -> salviaPainter
             PaperTone.AREIA_TERRACOTA -> terracotaPainter
             else -> null
+        }
+    }
+
+    // Recupera automaticamente caso uma restauração anterior tenha sido interrompida no meio
+    LaunchedEffect(Unit) {
+        val recovered = withContext(Dispatchers.IO) {
+            app.backupRestoreCoordinator.recoverInterruptedRestoreIfNeeded()
+        }
+        if (recovered) {
+            Toast.makeText(
+                context,
+                "Uma restauração interrompida anteriormente foi revertida com segurança.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -201,62 +218,101 @@ fun MainScreen(
     var showBackupDialog by remember { mutableStateOf(false) }
     var backupPassword by remember { mutableStateOf("") }
     var restorePassword by remember { mutableStateOf("") }
+    var restorePasswordError by remember { mutableStateOf<String?>(null) }
     var showRestorePasswordDialog by remember { mutableStateOf(false) }
+    var showRestoreConfirmDialog by remember { mutableStateOf(false) }
     var pendingRestoreContent by remember { mutableStateOf("") }
+    var pendingRestoreHeader by remember { mutableStateOf<BackupEnvelopeInspection?>(null) }
+    var pendingRestoreDraftCount by remember { mutableStateOf(0) }
     var pendingBackupPayload by remember { mutableStateOf<String?>(null) }
+    var isRestoreRunning by remember { mutableStateOf(false) }
+    var restoreFeedbackTitle by remember { mutableStateOf<String?>(null) }
+    var restoreFeedbackMessage by remember { mutableStateOf<String?>(null) }
+
+    suspend fun buildValidatedBackupPayload(password: String): String {
+        val snapshot = withContext(Dispatchers.IO) {
+            val prefs = app.userPreferencesRepository.readPreferencesSnapshot()
+            app.notesRepository.captureCurrentDatabaseSnapshot(prefs)
+        }
+        return withContext(Dispatchers.Default) {
+            if (password.isNotBlank()) {
+                BackupManager.exportEncryptedAvb(snapshot, password)
+            } else {
+                BackupManager.exportUnencryptedAvb(snapshot)
+            }
+        }
+    }
+
+    fun formatRestoreSuccessMessage(result: SafeRestoreResult.Success): String {
+        val base = "Backup restaurado com segurança: ${result.notesCount} ${if (result.notesCount == 1) "anotação" else "anotações"} e ${result.foldersCount} ${if (result.foldersCount == 1) "pasta" else "pastas"}."
+        return if (result.preservedDraftsCount > 0) {
+            "$base\n${result.preservedDraftsCount} ${if (result.preservedDraftsCount == 1) "rascunho local pendente foi preservado" else "rascunhos locais pendentes foram preservados"} para você revisar."
+        } else {
+            base
+        }
+    }
 
     val createBackupFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        if (uri != null && pendingBackupPayload != null) {
-            val payload = pendingBackupPayload!!
-            pendingBackupPayload = null
+        val payload = pendingBackupPayload
+        pendingBackupPayload = null
+        if (uri != null && payload != null) {
             scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use { os ->
-                            os.write(payload.toByteArray(Charsets.UTF_8))
-                        }
-                    }
-                    Toast.makeText(context, "Backup salvo com sucesso no aparelho!", Toast.LENGTH_LONG).show()
-                } catch (e: Exception) {
-                    Toast.makeText(context, "Erro ao salvar arquivo: ${e.message}", Toast.LENGTH_LONG).show()
+                val writeResult = withContext(Dispatchers.IO) {
+                    BackupFileStorageHelper.writeAvbFileAndEnsureExtension(
+                        contentResolver = context.contentResolver,
+                        uri = uri,
+                        payload = payload
+                    )
+                }
+                writeResult.onSuccess { savedName ->
+                    Toast.makeText(
+                        context,
+                        "Backup salvo com sucesso ($savedName).",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }.onFailure { err ->
+                    restoreFeedbackTitle = "Falha ao Salvar Backup"
+                    restoreFeedbackMessage = err.message ?: "Não foi possível gravar o arquivo de backup .avb no aparelho."
                 }
             }
-        } else {
-            pendingBackupPayload = null
         }
     }
 
-    suspend fun restoreBackupSnapshot(snapshot: BackupSnapshot) {
-        app.notesRepository.restoreSnapshot(snapshot)
-        app.userPreferencesRepository.setTheme(snapshot.theme)
-        app.userPreferencesRepository.setViewMode(snapshot.viewMode)
-        app.userPreferencesRepository.setDefaultPaper(snapshot.defaultPaper)
-        app.userPreferencesRepository.setFontSize(snapshot.fontSize)
-    }
-
     val restoreFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             scope.launch {
                 try {
                     val content = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                        BackupFileStorageHelper.readAvbContentSafely(context.contentResolver, uri)
+                    }.getOrThrow()
+
+                    val header = withContext(Dispatchers.Default) {
+                        BackupManager.inspectEnvelope(content)
                     }
-                    if (content.contains("\"encrypted\":true")) {
-                        pendingRestoreContent = content
+                    val draftCount = withContext(Dispatchers.IO) {
+                        app.backupRestoreCoordinator.getPendingDraftCount()
+                    }
+
+                    pendingRestoreContent = content
+                    pendingRestoreHeader = header
+                    pendingRestoreDraftCount = draftCount
+                    restorePassword = ""
+                    restorePasswordError = null
+
+                    if (header.encrypted) {
                         showRestorePasswordDialog = true
                     } else {
-                        val snapshot = withContext(Dispatchers.Default) {
-                            BackupManager.parseJsonSnapshot(content)
-                        }
-                        restoreBackupSnapshot(snapshot)
-                        Toast.makeText(context, "Backup restaurado com sucesso!", Toast.LENGTH_LONG).show()
+                        showRestoreConfirmDialog = true
                     }
                 } catch (e: Exception) {
-                    Toast.makeText(context, "Erro ao ler arquivo de backup: ${e.message}", Toast.LENGTH_LONG).show()
+                    pendingRestoreContent = ""
+                    pendingRestoreHeader = null
+                    restoreFeedbackTitle = "Backup Incompatível ou Inválido"
+                    restoreFeedbackMessage = e.message ?: "Não foi possível validar o arquivo selecionado. Nenhum dado foi alterado."
                 }
             }
         }
@@ -270,7 +326,7 @@ fun MainScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "O backup é 100% offline e salvo no seu próprio aparelho em formato seguro (.avb).",
+                        "O backup é 100% offline, assinado para o AnoteVocê e salvo em formato seguro (.avb).",
                         fontSize = 12.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -282,7 +338,9 @@ fun MainScreen(
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("backup_password_input")
                     )
 
                     Spacer(modifier = Modifier.height(4.dp))
@@ -290,38 +348,21 @@ fun MainScreen(
                     Button(
                         onClick = {
                             scope.launch {
-                                val allFolders = app.notesRepository.getAllFoldersList()
-                                val allNotes = app.notesRepository.getAllNotesList()
-                                val curTheme = app.userPreferencesRepository.theme.first()
-                                val curViewMode = app.userPreferencesRepository.viewMode.first()
-                                val curPaper = app.userPreferencesRepository.defaultPaper.first()
-                                val curFontSize = app.userPreferencesRepository.fontSize.first()
-
-                                val snapshot = BackupSnapshot(
-                                    notes = allNotes,
-                                    folders = allFolders,
-                                    theme = curTheme,
-                                    viewMode = curViewMode,
-                                    defaultPaper = curPaper,
-                                    fontSize = curFontSize
-                                )
-
-                                val finalPayload = withContext(Dispatchers.Default) {
-                                    val json = BackupManager.createJsonSnapshot(snapshot)
-                                    if (backupPassword.isNotBlank()) {
-                                        BackupManager.encryptPayload(json, backupPassword)
-                                    } else {
-                                        json
-                                    }
+                                try {
+                                    val finalPayload = buildValidatedBackupPayload(backupPassword)
+                                    pendingBackupPayload = finalPayload
+                                    showBackupDialog = false
+                                    backupPassword = ""
+                                    createBackupFileLauncher.launch("AnoteVoce_backup_${System.currentTimeMillis()}.avb")
+                                } catch (e: Exception) {
+                                    restoreFeedbackTitle = "Erro ao Gerar Backup"
+                                    restoreFeedbackMessage = e.message ?: "Não foi possível preparar o arquivo .avb."
                                 }
-
-                                pendingBackupPayload = finalPayload
-                                showBackupDialog = false
-                                backupPassword = ""
-                                createBackupFileLauncher.launch("AnoteVoce_backup_${System.currentTimeMillis()}.avb")
                             }
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("save_backup_button")
                     ) {
                         Icon(Icons.Default.Save, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
@@ -331,54 +372,49 @@ fun MainScreen(
                     OutlinedButton(
                         onClick = {
                             scope.launch {
-                                val allFolders = app.notesRepository.getAllFoldersList()
-                                val allNotes = app.notesRepository.getAllNotesList()
-                                val curTheme = app.userPreferencesRepository.theme.first()
-                                val curViewMode = app.userPreferencesRepository.viewMode.first()
-                                val curPaper = app.userPreferencesRepository.defaultPaper.first()
-                                val curFontSize = app.userPreferencesRepository.fontSize.first()
-
-                                val snapshot = BackupSnapshot(
-                                    notes = allNotes,
-                                    folders = allFolders,
-                                    theme = curTheme,
-                                    viewMode = curViewMode,
-                                    defaultPaper = curPaper,
-                                    fontSize = curFontSize
-                                )
-
-                                val finalPayload = withContext(Dispatchers.Default) {
-                                    val json = BackupManager.createJsonSnapshot(snapshot)
-                                    if (backupPassword.isNotBlank()) {
-                                        BackupManager.encryptPayload(json, backupPassword)
-                                    } else {
-                                        json
+                                try {
+                                    val fileName = "AnoteVoce_backup_${System.currentTimeMillis()}.avb"
+                                    val finalPayload = buildValidatedBackupPayload(backupPassword)
+                                    val shareUri = withContext(Dispatchers.IO) {
+                                        BackupFileStorageHelper.createShareableBackupUri(
+                                            context = context,
+                                            fileName = fileName,
+                                            payload = finalPayload
+                                        )
                                     }
+                                    val shareIntent = BackupFileStorageHelper.createBackupShareIntent(
+                                        context = context,
+                                        shareUri = shareUri,
+                                        fileName = fileName
+                                    )
+                                    context.startActivity(
+                                        Intent.createChooser(shareIntent, "Compartilhar Backup AnoteVocê (.avb)")
+                                    )
+                                    showBackupDialog = false
+                                    backupPassword = ""
+                                } catch (e: Exception) {
+                                    restoreFeedbackTitle = "Erro ao Compartilhar Backup"
+                                    restoreFeedbackMessage = e.message ?: "Não foi possível preparar o arquivo .avb para compartilhamento."
                                 }
-
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, "AnoteVoce_backup_${System.currentTimeMillis()}.avb")
-                                    putExtra(Intent.EXTRA_TEXT, finalPayload)
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "Compartilhar Backup AnoteVocê"))
-                                showBackupDialog = false
-                                backupPassword = ""
                             }
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("share_backup_button")
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Compartilhar Backup")
+                        Text("Compartilhar Backup (.avb)")
                     }
 
                     OutlinedButton(
                         onClick = {
                             showBackupDialog = false
-                            restoreFileLauncher.launch("*/*")
+                            restoreFileLauncher.launch(arrayOf("*/*"))
                         },
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("restore_backup_button")
                     ) {
                         Icon(Icons.Default.CloudUpload, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
@@ -392,50 +428,221 @@ fun MainScreen(
         )
     }
 
-    if (showRestorePasswordDialog) {
+    if (showRestoreConfirmDialog) {
+        val header = pendingRestoreHeader
         AlertDialog(
-            onDismissRequest = { showRestorePasswordDialog = false },
-            title = { Text("Backup Criptografado") },
+            onDismissRequest = {
+                if (!isRestoreRunning) {
+                    showRestoreConfirmDialog = false
+                    pendingRestoreContent = ""
+                    pendingRestoreHeader = null
+                }
+            },
+            title = { Text("Confirmar Restauração") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Este backup está protegido por senha. Digite a senha para restaurar:", fontSize = 13.sp)
-                    OutlinedTextField(
-                        value = restorePassword,
-                        onValueChange = { restorePassword = it },
-                        label = { Text("Senha do backup") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    Text(
+                        "Um backup preventivo dos seus dados atuais será criado e validado antes da restauração. Em seguida, suas anotações, pastas e configurações atuais serão substituídas pelo arquivo selecionado.",
+                        fontSize = 13.sp
                     )
+                    if (header != null) {
+                        val dateText = remember(header.createdAt) {
+                            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(header.createdAt))
+                        }
+                        Text(
+                            "Arquivo válido do ${header.product} criado em $dateText.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (pendingRestoreDraftCount > 0) {
+                        Text(
+                            "Aviso: você possui $pendingRestoreDraftCount ${if (pendingRestoreDraftCount == 1) "rascunho não finalizado" else "rascunhos não finalizados"}. Ele será preservado na lista de recuperação.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (isRestoreRunning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
                 }
             },
             confirmButton = {
                 Button(
+                    enabled = !isRestoreRunning,
                     onClick = {
                         scope.launch {
-                            try {
-                                val snapshot = withContext(Dispatchers.Default) {
-                                    val decryptedJson = BackupManager.decryptPayload(pendingRestoreContent, restorePassword)
-                                    BackupManager.parseJsonSnapshot(decryptedJson)
+                            isRestoreRunning = true
+                            val result = withContext(Dispatchers.IO) {
+                                app.backupRestoreCoordinator.restoreSafely(pendingRestoreContent, null)
+                            }
+                            isRestoreRunning = false
+                            showRestoreConfirmDialog = false
+                            pendingRestoreContent = ""
+                            pendingRestoreHeader = null
+                            when (result) {
+                                is SafeRestoreResult.Success -> {
+                                    Toast.makeText(
+                                        context,
+                                        formatRestoreSuccessMessage(result),
+                                        Toast.LENGTH_LONG
+                                    ).show()
                                 }
-                                restoreBackupSnapshot(snapshot)
-                                Toast.makeText(context, "Backup restaurado com sucesso!", Toast.LENGTH_LONG).show()
-                                showRestorePasswordDialog = false
-                                restorePassword = ""
-                                pendingRestoreContent = ""
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "Senha incorreta ou arquivo inválido!", Toast.LENGTH_LONG).show()
+                                is SafeRestoreResult.Failure -> {
+                                    restoreFeedbackTitle = "Restauração Não Concluída"
+                                    restoreFeedbackMessage = result.userMessage
+                                }
                             }
                         }
+                    },
+                    modifier = Modifier.testTag("confirm_restore_button")
+                ) { Text("Restaurar com Segurança") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isRestoreRunning,
+                    onClick = {
+                        showRestoreConfirmDialog = false
+                        pendingRestoreContent = ""
+                        pendingRestoreHeader = null
                     }
+                ) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (showRestorePasswordDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!isRestoreRunning) {
+                    showRestorePasswordDialog = false
+                    restorePassword = ""
+                    restorePasswordError = null
+                    pendingRestoreContent = ""
+                    pendingRestoreHeader = null
+                }
+            },
+            title = { Text("Backup Criptografado") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Este backup está protegido por senha. Um backup preventivo será criado antes de substituir suas anotações, pastas e configurações.",
+                        fontSize = 13.sp
+                    )
+                    if (pendingRestoreDraftCount > 0) {
+                        Text(
+                            "Aviso: $pendingRestoreDraftCount ${if (pendingRestoreDraftCount == 1) "rascunho local pendente será preservado" else "rascunhos locais pendentes serão preservados"}.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    OutlinedTextField(
+                        value = restorePassword,
+                        onValueChange = {
+                            restorePassword = it
+                            restorePasswordError = null
+                        },
+                        label = { Text("Senha do backup") },
+                        singleLine = true,
+                        enabled = !isRestoreRunning,
+                        isError = restorePasswordError != null,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("restore_password_input")
+                    )
+                    if (restorePasswordError != null) {
+                        Text(
+                            text = restorePasswordError!!,
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (isRestoreRunning) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isRestoreRunning,
+                    onClick = {
+                        if (restorePassword.isEmpty()) {
+                            restorePasswordError = "Digite a senha para descriptografar o backup."
+                            return@Button
+                        }
+                        scope.launch {
+                            isRestoreRunning = true
+                            val result = withContext(Dispatchers.IO) {
+                                app.backupRestoreCoordinator.restoreSafely(pendingRestoreContent, restorePassword)
+                            }
+                            isRestoreRunning = false
+                            when (result) {
+                                is SafeRestoreResult.Success -> {
+                                    showRestorePasswordDialog = false
+                                    restorePassword = ""
+                                    restorePasswordError = null
+                                    pendingRestoreContent = ""
+                                    pendingRestoreHeader = null
+                                    Toast.makeText(
+                                        context,
+                                        formatRestoreSuccessMessage(result),
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                                is SafeRestoreResult.Failure -> {
+                                    if (result.stage == RestoreStage.VALIDATION &&
+                                        result.cause is BackupValidationException.InvalidPasswordOrAuth
+                                    ) {
+                                        restorePasswordError = result.userMessage
+                                    } else {
+                                        showRestorePasswordDialog = false
+                                        restorePassword = ""
+                                        restorePasswordError = null
+                                        pendingRestoreContent = ""
+                                        pendingRestoreHeader = null
+                                        restoreFeedbackTitle = "Restauração Não Concluída"
+                                        restoreFeedbackMessage = result.userMessage
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_decrypt_restore_button")
                 ) { Text("Descriptografar e Restaurar") }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    showRestorePasswordDialog = false
-                    restorePassword = ""
-                    pendingRestoreContent = ""
-                }) { Text("Cancelar") }
+                TextButton(
+                    enabled = !isRestoreRunning,
+                    onClick = {
+                        showRestorePasswordDialog = false
+                        restorePassword = ""
+                        restorePasswordError = null
+                        pendingRestoreContent = ""
+                        pendingRestoreHeader = null
+                    }
+                ) { Text("Cancelar") }
+            }
+        )
+    }
+
+    if (restoreFeedbackMessage != null) {
+        AlertDialog(
+            onDismissRequest = {
+                restoreFeedbackTitle = null
+                restoreFeedbackMessage = null
+            },
+            title = { Text(restoreFeedbackTitle ?: "Aviso de Backup") },
+            text = { Text(restoreFeedbackMessage!!) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        restoreFeedbackTitle = null
+                        restoreFeedbackMessage = null
+                    },
+                    modifier = Modifier.testTag("backup_feedback_ok_button")
+                ) { Text("Entendi") }
             }
         )
     }
