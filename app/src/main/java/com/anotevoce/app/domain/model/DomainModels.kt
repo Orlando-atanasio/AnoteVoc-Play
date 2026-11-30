@@ -59,3 +59,60 @@ data class Note(
         }
     }
 }
+
+data class DraftCheckpoint(
+    val draftId: String,
+    val sessionId: String,
+    val targetNoteId: String?,
+    val isNewNote: Boolean,
+    val title: String,
+    val content: String,
+    val folderId: String?,
+    val paperTone: PaperTone,
+    val paperPattern: PaperPattern,
+    val fontSize: FontSize,
+    val isPinned: Boolean,
+    val initialFolderId: String?,
+    val fallbackSourceFolderId: String?,
+    val initialPaperTone: PaperTone,
+    val initialPaperPattern: PaperPattern,
+    val initialFontSize: FontSize,
+    val baseNoteUpdatedAt: Long?,
+    val noteCreatedAt: Long,
+    val checkpointRevision: Long,
+    val createdAt: Long,
+    val updatedAt: Long
+) {
+    val displayTitle: String
+        get() = title.trim().ifEmpty {
+            content.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(120) ?: "Rascunho sem título"
+        }
+
+    val displaySnippet: String
+        get() = if (title.isNotBlank()) {
+            content.trimStart().take(240).ifEmpty { "Sem conteúdo adicional" }
+        } else {
+            content.lineSequence().drop(1).firstOrNull { it.isNotBlank() }?.trim()?.take(240)
+                ?: "Sem conteúdo adicional"
+        }
+
+    val isEffectivelyEmpty: Boolean
+        get() = title.isBlank() && content.isBlank()
+}
+
+enum class DraftRecoveryConflict {
+    NONE,
+    ORIGINAL_MODIFIED_EXTERNALLY,
+    ORIGINAL_TRASHED,
+    ORIGINAL_DELETED
+}
+
+data class RecoverableDraftItem(
+    val checkpoint: DraftCheckpoint,
+    val conflict: DraftRecoveryConflict,
+    val resolvedFolderId: String?,
+    val folderMissingFallback: Boolean,
+    val folderDisplayName: String?,
+    val originalNoteUpdatedAt: Long?
+)
+

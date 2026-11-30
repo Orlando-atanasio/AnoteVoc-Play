@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -59,6 +60,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,6 +84,10 @@ fun MainScreen(
     var sharedTitle by remember { mutableStateOf("") }
     var sharedContent by remember { mutableStateOf("") }
     var showShareFolderPickerDialog by remember { mutableStateOf(false) }
+
+    var recoveryDraftIdForEditor by remember { mutableStateOf<String?>(null) }
+    var recoveryAsCopyForEditor by remember { mutableStateOf(false) }
+    var snoozedRecoveryDraftIds by remember { mutableStateOf(setOf<String>()) }
 
     // Busca de pastas na gaveta lateral
     var isDrawerSearchVisible by remember { mutableStateOf(false) }
@@ -115,6 +123,14 @@ fun MainScreen(
     val deletedFolders by app.notesRepository.getDeletedFolders().collectAsState(initial = emptyList())
     val allActiveNotes by app.notesRepository.getAllActiveNotes().collectAsState(initial = emptyList())
     val deletedNotes by app.notesRepository.getDeletedNotes().collectAsState(initial = emptyList())
+    val recoverableDrafts by app.notesRepository.observeRecoverableDrafts().collectAsState(initial = emptyList())
+    val isEditorVisible = editingNoteId != null || isCreatingNewNote
+    val pendingRecoveryDrafts = remember(recoverableDrafts, isEditorVisible) {
+        if (isEditorVisible) emptyList() else recoverableDrafts
+    }
+    val activeRecoveryDialogItem = remember(pendingRecoveryDrafts, snoozedRecoveryDraftIds) {
+        pendingRecoveryDrafts.firstOrNull { it.checkpoint.draftId !in snoozedRecoveryDraftIds }
+    }
     val pinnedNotes = remember(allActiveNotes) {
         allActiveNotes.filter { it.isPinned }
     }
@@ -935,6 +951,8 @@ fun MainScreen(
                 if (activeView != "trash") {
                     FloatingActionButton(
                         onClick = {
+                            recoveryDraftIdForEditor = null
+                            recoveryAsCopyForEditor = false
                             targetFolderForNewNote = activeFolderId
                             isCreatingNewNote = true
                         },
@@ -973,6 +991,81 @@ fun MainScreen(
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp)
                     )
+                }
+
+                // Banner discreto para rascunhos recuperáveis pendentes (mesmo se o diálogo inicial foi adiado)
+                if (pendingRecoveryDrafts.isNotEmpty() && activeView != "trash") {
+                    val topDraftItem = pendingRecoveryDrafts.first()
+                    val topDraft = topDraftItem.checkpoint
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .testTag("draft_recovery_banner"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = "Rascunho recuperável",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (pendingRecoveryDrafts.size == 1) {
+                                        "Rascunho não salvo: ${topDraft.displayTitle}"
+                                    } else {
+                                        "${pendingRecoveryDrafts.size} rascunhos não salvos disponíveis"
+                                    },
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            app.notesRepository.discardDraftCheckpoint(
+                                                draftId = topDraft.draftId,
+                                                sessionId = topDraft.sessionId
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("banner_discard_draft_button")
+                                ) {
+                                    Text("Descartar", color = MaterialTheme.colorScheme.error)
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Button(
+                                    onClick = {
+                                        snoozedRecoveryDraftIds = snoozedRecoveryDraftIds - topDraft.draftId
+                                    },
+                                    modifier = Modifier.testTag("banner_review_draft_button")
+                                ) {
+                                    Text("Revisar")
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Seção de Pastas Apagadas (quando na lixeira)
@@ -1115,6 +1208,8 @@ fun MainScreen(
                                         if (activeView == "trash") {
                                             trashNoteSelectedForAction = note
                                         } else {
+                                            recoveryDraftIdForEditor = null
+                                            recoveryAsCopyForEditor = false
                                             editingNoteId = note.id
                                         }
                                     }
@@ -1155,6 +1250,8 @@ fun MainScreen(
                                         if (activeView == "trash") {
                                             trashNoteSelectedForAction = note
                                         } else {
+                                            recoveryDraftIdForEditor = null
+                                            recoveryAsCopyForEditor = false
                                             editingNoteId = note.id
                                         }
                                     }
@@ -1176,12 +1273,16 @@ fun MainScreen(
                     initialFolderId = targetFolderForNewNote ?: activeFolderId,
                     initialTitle = if (editingNoteId == null) sharedTitle else "",
                     initialContent = if (editingNoteId == null) sharedContent else "",
+                    recoveryDraftId = recoveryDraftIdForEditor,
+                    recoveryAsCopy = recoveryAsCopyForEditor,
                     onClose = {
                         editingNoteId = null
                         isCreatingNewNote = false
                         targetFolderForNewNote = null
                         sharedTitle = ""
                         sharedContent = ""
+                        recoveryDraftIdForEditor = null
+                        recoveryAsCopyForEditor = false
                     }
                 )
             }
@@ -1213,6 +1314,8 @@ fun MainScreen(
     if (showShareFolderPickerDialog) {
         AlertDialog(
             onDismissRequest = {
+                recoveryDraftIdForEditor = null
+                recoveryAsCopyForEditor = false
                 targetFolderForNewNote = null
                 isCreatingNewNote = true
                 showShareFolderPickerDialog = false
@@ -1227,6 +1330,8 @@ fun MainScreen(
 
                     Surface(
                         onClick = {
+                            recoveryDraftIdForEditor = null
+                            recoveryAsCopyForEditor = false
                             targetFolderForNewNote = null
                             isCreatingNewNote = true
                             showShareFolderPickerDialog = false
@@ -1244,6 +1349,8 @@ fun MainScreen(
                     folders.forEach { f ->
                         Surface(
                             onClick = {
+                                recoveryDraftIdForEditor = null
+                                recoveryAsCopyForEditor = false
                                 targetFolderForNewNote = f.id
                                 isCreatingNewNote = true
                                 showShareFolderPickerDialog = false
@@ -1299,6 +1406,8 @@ fun MainScreen(
                                 newFolderName = ""
                                 showNewFolderDialog = false
                                 if (sharedTitle.isNotBlank() || sharedContent.isNotBlank()) {
+                                    recoveryDraftIdForEditor = null
+                                    recoveryAsCopyForEditor = false
                                     targetFolderForNewNote = newId
                                     isCreatingNewNote = true
                                 }
@@ -1394,6 +1503,176 @@ fun MainScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteFolderDialog = false }) { Text("Cancelar") }
+            }
+        )
+    }
+
+    // Diálogo de Recuperação de Rascunho (com detecção de conflito e fallback de pasta)
+    if (activeRecoveryDialogItem != null && !showShareFolderPickerDialog) {
+        val item = activeRecoveryDialogItem
+        val checkpoint = item.checkpoint
+        val formattedDate = remember(checkpoint.updatedAt) {
+            SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(checkpoint.updatedAt))
+        }
+        val openRecoveredDraft: (asCopy: Boolean) -> Unit = { asCopy ->
+            recoveryDraftIdForEditor = checkpoint.draftId
+            recoveryAsCopyForEditor = asCopy
+            targetFolderForNewNote = item.resolvedFolderId
+            if (asCopy || checkpoint.isNewNote) {
+                editingNoteId = null
+                isCreatingNewNote = true
+            } else {
+                editingNoteId = checkpoint.targetNoteId
+                isCreatingNewNote = checkpoint.targetNoteId == null
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = {
+                snoozedRecoveryDraftIds = snoozedRecoveryDraftIds + checkpoint.draftId
+            },
+            title = {
+                Text(
+                    text = when (item.conflict) {
+                        DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY -> "Conflito ao recuperar rascunho"
+                        DraftRecoveryConflict.ORIGINAL_TRASHED,
+                        DraftRecoveryConflict.ORIGINAL_DELETED -> "Nota original indisponível"
+                        DraftRecoveryConflict.NONE -> "Rascunho não salvo encontrado"
+                    }
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (checkpoint.isNewNote) {
+                            "Nova anotação não finalizada · $formattedDate"
+                        } else {
+                            "Edição em anotação existente · $formattedDate"
+                        },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = checkpoint.displayTitle,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = checkpoint.displaySnippet,
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (item.folderMissingFallback) {
+                        Text(
+                            text = "A pasta original não está mais disponível; o rascunho será recuperado em \"Todas no meu phone\".",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    when (item.conflict) {
+                        DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY -> {
+                            Text(
+                                text = "A nota original foi alterada após este rascunho. Escolha recuperar como uma nova cópia segura ou substituir a nota original.",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        DraftRecoveryConflict.ORIGINAL_TRASHED -> {
+                            Text(
+                                text = "A nota original está em Apagados. Você pode recuperar este rascunho como uma nova nota sem perder seu conteúdo.",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        DraftRecoveryConflict.ORIGINAL_DELETED -> {
+                            Text(
+                                text = "A nota original não existe mais. Você pode recuperar este rascunho como uma nova nota.",
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        DraftRecoveryConflict.NONE -> Unit
+                    }
+                }
+            },
+            confirmButton = {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    when (item.conflict) {
+                        DraftRecoveryConflict.NONE -> {
+                            Button(
+                                onClick = { openRecoveredDraft(false) },
+                                modifier = Modifier.testTag("dialog_recover_draft_button")
+                            ) {
+                                Text("Recuperar")
+                            }
+                        }
+                        DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY -> {
+                            Button(
+                                onClick = { openRecoveredDraft(true) },
+                                modifier = Modifier.testTag("dialog_recover_copy_button")
+                            ) {
+                                Text("Recuperar como cópia")
+                            }
+                            TextButton(
+                                onClick = { openRecoveredDraft(false) },
+                                modifier = Modifier.testTag("dialog_recover_overwrite_button")
+                            ) {
+                                Text("Substituir original")
+                            }
+                        }
+                        DraftRecoveryConflict.ORIGINAL_TRASHED,
+                        DraftRecoveryConflict.ORIGINAL_DELETED -> {
+                            Button(
+                                onClick = { openRecoveredDraft(true) },
+                                modifier = Modifier.testTag("dialog_recover_as_new_button")
+                            ) {
+                                Text("Recuperar como nova nota")
+                            }
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = {
+                            snoozedRecoveryDraftIds = snoozedRecoveryDraftIds + checkpoint.draftId
+                        },
+                        modifier = Modifier.testTag("dialog_snooze_draft_button")
+                    ) {
+                        Text("Depois")
+                    }
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                app.notesRepository.discardDraftCheckpoint(
+                                    draftId = checkpoint.draftId,
+                                    sessionId = checkpoint.sessionId
+                                )
+                            }
+                        },
+                        modifier = Modifier.testTag("dialog_discard_draft_button")
+                    ) {
+                        Text("Descartar", color = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
         )
     }

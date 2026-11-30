@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,11 +53,14 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.anotevoce.app.AnoteVoceApp
 import com.anotevoce.app.R
 import com.anotevoce.app.domain.model.*
+import com.anotevoce.app.presentation.editor.CloseFlushResult
+import com.anotevoce.app.presentation.editor.EditorPersistenceStatus
+import com.anotevoce.app.presentation.editor.NoteEditorViewModel
 import com.anotevoce.app.presentation.theme.*
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -170,13 +174,21 @@ fun EditorScreen(
     initialFolderId: String?,
     initialTitle: String = "",
     initialContent: String = "",
+    recoveryDraftId: String? = null,
+    recoveryAsCopy: Boolean = false,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val currentNoteId = remember { noteId ?: UUID.randomUUID().toString() }
-    var isNewNote by remember { mutableStateOf(noteId == null) }
+    val sessionNonce = rememberSaveable { UUID.randomUUID().toString() }
+    val editorViewModel: NoteEditorViewModel = viewModel(
+        factory = remember(app) {
+            NoteEditorViewModel.factory(app.notesRepository, app.persistenceScope)
+        }
+    )
+    val sessionState by editorViewModel.sessionState.collectAsState()
+
     var noteLoaded by remember { mutableStateOf(false) }
 
     var title by remember { mutableStateOf(initialTitle) }
@@ -190,10 +202,10 @@ fun EditorScreen(
     var isPinned by remember { mutableStateOf(false) }
     var createdAt by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    var isSaving by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     var showPaperSheet by remember { mutableStateOf(false) }
     var isExiting by remember { mutableStateOf(false) }
+    var closeErrorRetried by remember { mutableStateOf(false) }
 
     var showMoveFolderDialog by remember { mutableStateOf(false) }
     var showCreateFolderDialogInEditor by remember { mutableStateOf(false) }
@@ -265,10 +277,57 @@ fun EditorScreen(
     val undoStack = remember { mutableStateListOf<TextFieldValue>() }
     val redoStack = remember { mutableStateListOf<TextFieldValue>() }
 
-    // Carregar nota existente se houver
-    LaunchedEffect(noteId) {
-        if (noteId != null) {
-            val existing = app.notesRepository.getNote(noteId)
+    fun isNoteEffectivelyEmpty(): Boolean =
+        title.isBlank() &&
+            contentValue.text.isBlank() &&
+            (!isChecklistMode || checklistItems.all { it.text.isBlank() })
+
+    fun currentSerializedContent(): String =
+        if (isChecklistMode) serializeChecklist() else contentValue.text
+
+    fun draftFingerprint(
+        t: String = title,
+        c: String = currentSerializedContent(),
+        pt: PaperTone = paperTone,
+        pp: PaperPattern = paperPattern,
+        fs: FontSize = fontSize,
+        pin: Boolean = isPinned,
+        fid: String? = noteFolderId
+    ): String = listOf(t, c, pt.id, pp.id, fs.id, pin.toString(), fid.orEmpty()).joinToString("\u0000")
+
+    var baselineFingerprint by remember { mutableStateOf<String?>(null) }
+
+    fun notifySessionChanged(immediate: Boolean = false) {
+        if (!noteLoaded) return
+        val content = currentSerializedContent()
+        baselineFingerprint = draftFingerprint(c = content)
+        closeErrorRetried = false
+        editorViewModel.onDraftChanged(
+            sessionNonce = sessionNonce,
+            title = title,
+            content = content,
+            folderId = noteFolderId,
+            paperTone = paperTone,
+            paperPattern = paperPattern,
+            fontSize = fontSize,
+            isPinned = isPinned,
+            createdAt = createdAt,
+            isEffectivelyEmpty = isNoteEffectivelyEmpty(),
+            immediate = immediate
+        )
+    }
+
+    // Inicia ou reconecta sessão isolada e carrega nota existente ou rascunho recuperado se houver
+    LaunchedEffect(sessionNonce) {
+        val hasInitialSharedContent = initialTitle.isNotBlank() || initialContent.isNotBlank()
+        editorViewModel.ensureSession(
+            sessionNonce = sessionNonce,
+            requestedNoteId = noteId,
+            initialFolderId = initialFolderId,
+            initialHasUnsavedContent = recoveryDraftId != null || (noteId == null && hasInitialSharedContent),
+            recoveryDraftId = recoveryDraftId,
+            recoveryAsCopy = recoveryAsCopy
+        ) { existing ->
             if (existing != null) {
                 title = existing.title
                 contentValue = TextFieldValue(existing.content, TextRange(existing.content.length))
@@ -278,86 +337,80 @@ fun EditorScreen(
                 fontSize = existing.fontSize
                 isPinned = existing.isPinned
                 createdAt = existing.createdAt
-                isNewNote = false
                 isChecklistMode = parseChecklist(existing.content)
+                baselineFingerprint = draftFingerprint(
+                    t = existing.title,
+                    c = if (isChecklistMode) serializeChecklist() else existing.content,
+                    pt = existing.paperTone,
+                    pp = existing.paperPattern,
+                    fs = existing.fontSize,
+                    pin = existing.isPinned,
+                    fid = existing.folderId
+                )
+            } else {
+                if (initialContent.isNotBlank()) {
+                    isChecklistMode = parseChecklist(initialContent)
+                }
+                if (hasInitialSharedContent) {
+                    baselineFingerprint = null
+                } else {
+                    baselineFingerprint = draftFingerprint()
+                }
             }
-        } else {
-            if (initialContent.isNotBlank()) {
-                isChecklistMode = parseChecklist(initialContent)
-            }
-        }
-        noteLoaded = true
-    }
-
-    fun buildNote(
-        t: String = title,
-        c: String = if (isChecklistMode) serializeChecklist() else contentValue.text,
-        pt: PaperTone = paperTone,
-        pp: PaperPattern = paperPattern,
-        fs: FontSize = fontSize,
-        pin: Boolean = isPinned,
-        fid: String? = noteFolderId
-    ): Note = Note(
-        id = currentNoteId,
-        folderId = fid,
-        title = t,
-        content = c,
-        paperTone = pt,
-        paperPattern = pp,
-        fontSize = fs,
-        isPinned = pin,
-        createdAt = createdAt,
-        updatedAt = System.currentTimeMillis(),
-        deletedAt = null,
-        deletedWithFolder = false
-    )
-
-    fun isNoteEffectivelyEmpty(): Boolean =
-        title.isBlank() &&
-            contentValue.text.isBlank() &&
-            (!isChecklistMode || checklistItems.all { it.text.isBlank() })
-
-    fun performSave(onSaved: (() -> Unit)? = null) {
-        if (!noteLoaded) {
-            onSaved?.invoke()
-            return
-        }
-        if (isNoteEffectivelyEmpty() && isNewNote) {
-            onSaved?.invoke()
-            return
-        }
-        val currentContent = if (isChecklistMode) serializeChecklist() else contentValue.text
-
-        scope.launch {
-            val noteToSave = buildNote(c = currentContent)
-            app.notesRepository.saveNote(noteToSave)
-            isNewNote = false
-            isSaving = false
-            onSaved?.invoke()
+            noteLoaded = true
         }
     }
 
-    // Autosave com debounce (500ms)
-    LaunchedEffect(title, contentValue.text, checklistItems.map { it.text + it.isDone }, paperTone, paperPattern, fontSize, isPinned, noteFolderId) {
-        if (!noteLoaded) return@LaunchedEffect
-        if (!isNoteEffectivelyEmpty() || !isNewNote) {
-            isSaving = true
-            delay(500)
-            performSave()
+    DisposableEffect(sessionNonce) {
+        onDispose {
+            val isChangingConfigs = (context as? android.app.Activity)?.isChangingConfigurations == true
+            if (!isChangingConfigs) {
+                editorViewModel.onEditorDisposed(sessionNonce)
+            }
+        }
+    }
+
+    // Coordenação de autosave com debounce e controle de revisões na sessão
+    val currentFingerprint = if (noteLoaded) draftFingerprint() else null
+    LaunchedEffect(noteLoaded, currentFingerprint) {
+        if (!noteLoaded || currentFingerprint == null) return@LaunchedEffect
+        if (currentFingerprint != baselineFingerprint) {
+            notifySessionChanged(immediate = false)
         }
     }
 
     fun handleClose() {
         if (isExiting) return
         isExiting = true
-        if (noteLoaded && (!isNoteEffectivelyEmpty() || !isNewNote)) {
-            val currentContent = if (isChecklistMode) serializeChecklist() else contentValue.text
-            scope.launch {
-                app.notesRepository.saveNote(buildNote(c = currentContent))
-                onClose()
+        val currentContent = currentSerializedContent()
+        editorViewModel.closeSession(
+            sessionNonce = sessionNonce,
+            title = title,
+            content = currentContent,
+            folderId = noteFolderId,
+            paperTone = paperTone,
+            paperPattern = paperPattern,
+            fontSize = fontSize,
+            isPinned = isPinned,
+            createdAt = createdAt,
+            isEffectivelyEmpty = isNoteEffectivelyEmpty()
+        ) { result ->
+            when (result) {
+                is CloseFlushResult.Success -> onClose()
+                is CloseFlushResult.Failed -> {
+                    isExiting = false
+                    if (closeErrorRetried) {
+                        onClose()
+                    } else {
+                        closeErrorRetried = true
+                        Toast.makeText(
+                            context,
+                            "Erro ao salvar nota: ${result.message}. Toque em voltar novamente para sair.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
-        } else {
-            onClose()
         }
     }
 
@@ -548,10 +601,33 @@ fun EditorScreen(
                                 Spacer(modifier = Modifier.width(2.dp))
                                 Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = textColor, modifier = Modifier.size(16.dp))
                             }
+                            val statusLabel: String
+                            val statusColor: Color
+                            when (sessionState.status) {
+                                is EditorPersistenceStatus.Pending,
+                                is EditorPersistenceStatus.Saving,
+                                is EditorPersistenceStatus.Closing -> {
+                                    statusLabel = "Salvando..."
+                                    statusColor = mutedTextColor
+                                }
+                                is EditorPersistenceStatus.Error -> {
+                                    statusLabel = "Erro ao salvar"
+                                    statusColor = MaterialTheme.colorScheme.error
+                                }
+                                is EditorPersistenceStatus.Trashed -> {
+                                    statusLabel = "Movida para apagados"
+                                    statusColor = mutedTextColor
+                                }
+                                is EditorPersistenceStatus.Idle,
+                                is EditorPersistenceStatus.Saved -> {
+                                    statusLabel = "Salvo"
+                                    statusColor = mutedTextColor
+                                }
+                            }
                             Text(
-                                text = if (isSaving) "Salvando..." else "Salvo",
+                                text = statusLabel,
                                 fontSize = 11.sp,
-                                color = mutedTextColor
+                                color = statusColor
                             )
                         }
                     },
@@ -608,13 +684,8 @@ fun EditorScreen(
                         }
                         IconButton(
                             onClick = {
-                                val newPinned = !isPinned
-                                isPinned = newPinned
-                                if (noteLoaded) {
-                                    scope.launch {
-                                        app.notesRepository.saveNote(buildNote(pin = newPinned))
-                                    }
-                                }
+                                isPinned = !isPinned
+                                notifySessionChanged(immediate = true)
                             },
                             modifier = Modifier.size(36.dp)
                         ) {
@@ -654,23 +725,40 @@ fun EditorScreen(
                                     leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null) },
                                     onClick = {
                                         showMenu = false
-                                        val newPinned = !isPinned
-                                        isPinned = newPinned
-                                        if (noteLoaded) {
-                                            scope.launch {
-                                                app.notesRepository.saveNote(buildNote(pin = newPinned))
-                                            }
-                                        }
+                                        isPinned = !isPinned
+                                        notifySessionChanged(immediate = true)
                                     }
                                 )
+                                if (recoveryDraftId != null && sessionState.isNewNote) {
+                                    DropdownMenuItem(
+                                        text = { Text("Descartar rascunho", color = MaterialTheme.colorScheme.error) },
+                                        leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                                        onClick = {
+                                            showMenu = false
+                                            if (!isExiting) {
+                                                isExiting = true
+                                                editorViewModel.discardCurrentDraft(sessionNonce) {
+                                                    onClose()
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Mover para apagados", color = MaterialTheme.colorScheme.error) },
                                     leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
                                     onClick = {
                                         showMenu = false
-                                        scope.launch {
-                                            app.notesRepository.moveToTrash(currentNoteId)
-                                            onClose()
+                                        if (!isExiting) {
+                                            isExiting = true
+                                            editorViewModel.moveToTrash(sessionNonce) { result ->
+                                                if (result.isSuccess) {
+                                                    onClose()
+                                                } else {
+                                                    isExiting = false
+                                                    Toast.makeText(context, "Erro ao mover para apagados", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
                                         }
                                     }
                                 )
@@ -758,13 +846,8 @@ fun EditorScreen(
                         // Seletor de Tamanho de Fonte (3 estágios: A / A+ / A++)
                         FilledTonalButton(
                             onClick = {
-                                val nextFont = FontSize.next(fontSize)
-                                fontSize = nextFont
-                                if (noteLoaded) {
-                                    scope.launch {
-                                        app.notesRepository.saveNote(buildNote(fs = nextFont))
-                                    }
-                                }
+                                fontSize = FontSize.next(fontSize)
+                                notifySessionChanged(immediate = true)
                             },
                             colors = ButtonDefaults.filledTonalButtonColors(
                                 containerColor = if (isDarkPaper) Color(0xFF333834) else Color(0xFFF0ECE4)
@@ -1193,12 +1276,7 @@ fun EditorScreen(
                                             .weight(1f)
                                             .clickable {
                                                 paperTone = p
-                                                if (noteLoaded) {
-                                                    scope.launch {
-                                                        app.notesRepository.saveNote(buildNote(pt = p))
-                                                        isNewNote = false
-                                                    }
-                                                }
+                                                notifySessionChanged(immediate = true)
                                             },
                                         shape = RoundedCornerShape(12.dp),
                                         colors = CardDefaults.cardColors(
@@ -1271,12 +1349,7 @@ fun EditorScreen(
                             OutlinedButton(
                                 onClick = {
                                     paperPattern = pattern
-                                    if (noteLoaded) {
-                                        scope.launch {
-                                            app.notesRepository.saveNote(buildNote(pp = pattern))
-                                            isNewNote = false
-                                        }
-                                    }
+                                    notifySessionChanged(immediate = true)
                                 },
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(10.dp),
@@ -1315,11 +1388,7 @@ fun EditorScreen(
                         Surface(
                             onClick = {
                                 noteFolderId = null
-                                if (noteLoaded) {
-                                    scope.launch {
-                                        app.notesRepository.saveNote(buildNote(fid = null))
-                                    }
-                                }
+                                notifySessionChanged(immediate = true)
                                 showMoveFolderDialog = false
                             },
                             shape = RoundedCornerShape(10.dp),
@@ -1340,11 +1409,7 @@ fun EditorScreen(
                             Surface(
                                 onClick = {
                                     noteFolderId = f.id
-                                    if (noteLoaded) {
-                                        scope.launch {
-                                            app.notesRepository.saveNote(buildNote(fid = f.id))
-                                        }
-                                    }
+                                    notifySessionChanged(immediate = true)
                                     showMoveFolderDialog = false
                                 },
                                 shape = RoundedCornerShape(10.dp),
@@ -1397,9 +1462,7 @@ fun EditorScreen(
                                 if (result.isSuccess) {
                                     val newId = result.getOrNull()
                                     noteFolderId = newId
-                                    if (noteLoaded) {
-                                        app.notesRepository.saveNote(buildNote(fid = newId))
-                                    }
+                                    notifySessionChanged(immediate = true)
                                     newFolderNameInEditor = ""
                                     showCreateFolderDialogInEditor = false
                                     showMoveFolderDialog = false

@@ -24,10 +24,10 @@ interface NoteDao {
     @Query("SELECT * FROM note WHERE id = :id LIMIT 1")
     fun observeNoteById(id: String): Flow<NoteEntity?>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insert(note: NoteEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insertAll(notes: List<NoteEntity>)
 
     @Update

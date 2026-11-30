@@ -2,10 +2,18 @@ package com.anotevoce.app.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import java.util.UUID
 
-@Entity(tableName = "folder")
+@Entity(
+    tableName = "folder",
+    indices = [
+        Index("normalized_name"),
+        Index("deleted_at"),
+        Index("parent_folder_id")
+    ]
+)
 data class FolderEntity(
     @PrimaryKey
     val id: String = UUID.randomUUID().toString(),

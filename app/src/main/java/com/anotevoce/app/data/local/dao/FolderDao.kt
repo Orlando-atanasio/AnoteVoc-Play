@@ -18,10 +18,10 @@ interface FolderDao {
     @Query("SELECT * FROM folder WHERE normalized_name = :normalizedName AND deleted_at IS NULL LIMIT 1")
     suspend fun findActiveByNormalizedName(normalizedName: String): FolderEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insert(folder: FolderEntity)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun insertAll(folders: List<FolderEntity>)
 
     @Update
