@@ -5,6 +5,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,11 +32,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -299,6 +304,174 @@ internal fun EditorPersistenceStatusText(
         text = statusLabel,
         fontSize = 11.sp,
         color = statusColor
+    )
+}
+
+internal const val DOTTED_PAPER_STEP_DP = 28f
+internal const val DOTTED_PAPER_START_X_DP = 20f
+internal const val DOTTED_PAPER_START_Y_DP = 130f
+internal const val DOTTED_PAPER_MIN_Y_DP = 60f
+internal const val DOTTED_PAPER_DOT_RADIUS_PX = 2.2f
+
+internal class DottedPaperGridCache private constructor(
+    val widthPx: Float,
+    val heightPx: Float,
+    val density: Float,
+    val stepPx: Float,
+    val minYPx: Float,
+    val baseStartYPx: Float,
+    val columns: Int,
+    val maxRows: Int,
+    val lastStaticRowYPx: Float,
+    val points: FloatArray
+) {
+    fun countVisibleFloats(scrollOffsetPx: Float): Int {
+        if (columns == 0 || maxRows == 0) return 0
+        val clampedOffset = if (scrollOffsetPx < 0f) 0f else scrollOffsetPx
+        val visibleRows = if (lastStaticRowYPx - clampedOffset >= heightPx) {
+            maxRows - 1
+        } else {
+            maxRows
+        }
+        return visibleRows.coerceAtLeast(0) * columns * 2
+    }
+
+    companion object {
+        fun build(widthPx: Float, heightPx: Float, density: Float): DottedPaperGridCache {
+            val stepPx = DOTTED_PAPER_STEP_DP * density
+            val startXPx = DOTTED_PAPER_START_X_DP * density
+            val baseStartYPx = DOTTED_PAPER_START_Y_DP * density
+            val minYPx = DOTTED_PAPER_MIN_Y_DP * density
+
+            if (widthPx <= 0f || heightPx <= 0f || stepPx <= 0f) {
+                return DottedPaperGridCache(
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    density = density,
+                    stepPx = stepPx,
+                    minYPx = minYPx,
+                    baseStartYPx = baseStartYPx,
+                    columns = 0,
+                    maxRows = 0,
+                    lastStaticRowYPx = 0f,
+                    points = FloatArray(0)
+                )
+            }
+
+            var cols = 0
+            var xProbe = startXPx
+            while (xProbe < widthPx) {
+                cols++
+                xProbe += stepPx
+            }
+
+            var rows = 0
+            var yProbe = baseStartYPx
+            var lastY = 0f
+            while (yProbe - stepPx < heightPx) {
+                if (yProbe >= minYPx) {
+                    rows++
+                    lastY = yProbe
+                }
+                yProbe += stepPx
+            }
+
+            if (cols == 0 || rows == 0) {
+                return DottedPaperGridCache(
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    density = density,
+                    stepPx = stepPx,
+                    minYPx = minYPx,
+                    baseStartYPx = baseStartYPx,
+                    columns = cols,
+                    maxRows = rows,
+                    lastStaticRowYPx = lastY,
+                    points = FloatArray(0)
+                )
+            }
+
+            val points = FloatArray(rows * cols * 2)
+            var idx = 0
+            var y = baseStartYPx
+            for (r in 0 until rows) {
+                while (y < minYPx) {
+                    y += stepPx
+                }
+                var x = startXPx
+                for (c in 0 until cols) {
+                    points[idx++] = x
+                    points[idx++] = y
+                    x += stepPx
+                }
+                y += stepPx
+            }
+
+            return DottedPaperGridCache(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                density = density,
+                stepPx = stepPx,
+                minYPx = minYPx,
+                baseStartYPx = baseStartYPx,
+                columns = cols,
+                maxRows = rows,
+                lastStaticRowYPx = lastY,
+                points = points
+            )
+        }
+    }
+}
+
+@Composable
+internal fun DottedPaperBackground(
+    linePatternColor: Color,
+    scrollState: ScrollState,
+    modifier: Modifier = Modifier,
+    onCacheBuilt: (() -> Unit)? = null,
+    onDrawBatch: ((floatCount: Int, offsetPx: Float) -> Unit)? = null
+) {
+    val paint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = DOTTED_PAPER_DOT_RADIUS_PX * 2f
+            strokeCap = android.graphics.Paint.Cap.ROUND
+        }
+    }
+    val currentColor by rememberUpdatedState(linePatternColor)
+    val currentOnCacheBuilt by rememberUpdatedState(onCacheBuilt)
+    val currentOnDrawBatch by rememberUpdatedState(onDrawBatch)
+
+    Spacer(
+        modifier = modifier.drawWithCache {
+            val grid = DottedPaperGridCache.build(
+                widthPx = size.width,
+                heightPx = size.height,
+                density = density
+            )
+            currentOnCacheBuilt?.invoke()
+            onDrawBehind {
+                val stepPx = grid.stepPx
+                if (stepPx <= 0f || grid.points.isEmpty()) return@onDrawBehind
+                val offset = scrollState.value.toFloat() % stepPx
+                val floatCount = grid.countVisibleFloats(offset)
+                if (floatCount <= 0) return@onDrawBehind
+
+                val targetArgb = currentColor.toArgb()
+                if (paint.color != targetArgb) {
+                    paint.color = targetArgb
+                }
+                currentOnDrawBatch?.invoke(floatCount, offset)
+                translate(left = 0f, top = -offset) {
+                    drawContext.canvas.nativeCanvas.drawPoints(
+                        grid.points,
+                        0,
+                        floatCount,
+                        paint
+                    )
+                }
+            }
+        }
     )
 }
 
@@ -687,25 +860,11 @@ fun EditorScreen(
                 }
             }
         } else if (paperPattern == PaperPattern.PONTILHADO) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val stepPx = 28.dp.toPx()
-                val offset = scrollState.value.toFloat() % stepPx
-                var y = 130.dp.toPx() - offset
-                while (y < size.height) {
-                    if (y >= 60.dp.toPx()) {
-                        var x = 20.dp.toPx()
-                        while (x < size.width) {
-                            drawCircle(
-                                color = linePatternColor,
-                                radius = 2.2f,
-                                center = Offset(x, y)
-                            )
-                            x += stepPx
-                        }
-                    }
-                    y += stepPx
-                }
-            }
+            DottedPaperBackground(
+                linePatternColor = linePatternColor,
+                scrollState = scrollState,
+                modifier = Modifier.fillMaxSize()
+            )
         }
 
         // Conteúdo do Editor e Barras
