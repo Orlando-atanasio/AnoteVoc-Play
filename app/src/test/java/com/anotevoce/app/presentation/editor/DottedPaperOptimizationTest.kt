@@ -188,7 +188,8 @@ class DottedPaperOptimizationTest {
             activity.setContentView(view)
 
             fun pumpLayoutAndDraw(wDp: Int = boxWidthDp, hDp: Int = boxHeightDp) {
-                ShadowLooper.idleMainLooper()
+                androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS)
                 val density = activity.resources.displayMetrics.density
                 val wPx = (wDp * density).toInt()
                 val hPx = (hDp * density).toInt()
@@ -200,7 +201,7 @@ class DottedPaperOptimizationTest {
                 val bitmap = Bitmap.createBitmap(wPx.coerceAtLeast(1), hPx.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(bitmap)
                 view.draw(canvas)
-                ShadowLooper.idleMainLooper()
+                ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS)
             }
 
             pumpLayoutAndDraw()
@@ -216,25 +217,39 @@ class DottedPaperOptimizationTest {
             // Simula rolagem contínua: NÃO deve reconstruir o cache de pontos
             runBlocking {
                 scrollState.scrollTo(15)
-                pumpLayoutAndDraw()
-                scrollState.scrollTo(40)
-                pumpLayoutAndDraw()
-                scrollState.scrollTo(115)
-                pumpLayoutAndDraw()
             }
+            pumpLayoutAndDraw()
+            runBlocking {
+                scrollState.scrollTo(40)
+            }
+            pumpLayoutAndDraw()
+            runBlocking {
+                scrollState.scrollTo(115)
+            }
+            pumpLayoutAndDraw()
             assertEquals(buildsBeforeScrollAndTint, cacheBuilds.get())
             assertTrue(drawCalls.get() > drawsBeforeScroll)
             assertTrue(lastOffsetPx > 0f)
 
             // Troca de tom claro -> escuro altera apenas a cor do Paint sem reconstruir o cache geométrico
-            patternColor = Color(0x45FFFFFF)
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                patternColor = Color(0x45FFFFFF)
+            }
             pumpLayoutAndDraw()
             assertEquals(buildsBeforeScrollAndTint, cacheBuilds.get())
 
             // Redimensionamento de tela/janela invalida o drawWithCache e reconstrói para o novo tamanho
-            boxWidthDp = 500
-            boxHeightDp = 760
-            pumpLayoutAndDraw(500, 760)
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                boxWidthDp = 500
+                boxHeightDp = 760
+            }
+            view.requestLayout()
+            val resizeDeadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < resizeDeadline && cacheBuilds.get() < buildsBeforeScrollAndTint + 1) {
+                pumpLayoutAndDraw(500, 760)
+                if (cacheBuilds.get() >= buildsBeforeScrollAndTint + 1) break
+                Thread.sleep(10L)
+            }
             assertEquals(buildsBeforeScrollAndTint + 1, cacheBuilds.get())
         } finally {
             (composeView?.parent as? ViewGroup)?.removeView(composeView)

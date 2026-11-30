@@ -475,6 +475,215 @@ internal fun DottedPaperBackground(
     )
 }
 
+@Immutable
+internal data class ChecklistPartition(
+    val pending: List<TaskItem>,
+    val done: List<TaskItem>,
+    val indexById: Map<String, Int>
+)
+
+internal fun partitionChecklistItems(items: List<TaskItem>): ChecklistPartition {
+    if (items.isEmpty()) {
+        return ChecklistPartition(emptyList(), emptyList(), emptyMap())
+    }
+    val pending = ArrayList<TaskItem>(items.size)
+    val done = ArrayList<TaskItem>()
+    val indexById = HashMap<String, Int>(items.size * 2)
+    for (i in items.indices) {
+        val item = items[i]
+        indexById[item.id] = i
+        if (item.isDone) {
+            done.add(item)
+        } else {
+            pending.add(item)
+        }
+    }
+    return ChecklistPartition(pending = pending, done = done, indexById = indexById)
+}
+
+internal fun resolveChecklistItemIndex(
+    items: List<TaskItem>,
+    id: String,
+    hintIndex: Int = -1
+): Int {
+    if (hintIndex in items.indices && items[hintIndex].id == id) {
+        return hintIndex
+    }
+    return items.indexOfFirst { it.id == id }
+}
+
+@Stable
+internal class ChecklistActions(
+    private val checklistItems: MutableList<TaskItem>,
+    private val indexByIdProvider: () -> Map<String, Int>,
+    private val onRequestFocus: (String) -> Unit,
+    private val onConsumeFocus: (String) -> Unit,
+    private val onChecklistEmptied: () -> Unit
+) {
+    private fun resolveIndex(id: String): Int =
+        resolveChecklistItemIndex(checklistItems, id, indexByIdProvider()[id] ?: -1)
+
+    fun toggleDone(id: String, markDone: Boolean) {
+        val index = resolveIndex(id)
+        if (index == -1) return
+        val current = checklistItems[index]
+        if (markDone && current.text.isBlank()) return
+        if (current.isDone != markDone) {
+            checklistItems[index] = current.copy(isDone = markDone)
+        }
+    }
+
+    fun updateText(id: String, newText: String) {
+        val index = resolveIndex(id)
+        if (index == -1) return
+        val current = checklistItems[index]
+        if (newText.contains('\n')) {
+            val parts = newText.split('\n')
+            if (parts.size > 2 || (parts.size == 2 && parts[1].isNotEmpty())) {
+                // Colagem de múltiplas linhas
+                val nonEmpty = parts.filter { it.isNotBlank() }
+                if (nonEmpty.isNotEmpty()) {
+                    checklistItems[index] = current.copy(text = nonEmpty.first())
+                    val extra = nonEmpty.drop(1)
+                    if (extra.isNotEmpty()) {
+                        val addedItems = extra.map { TaskItem(text = it) }
+                        checklistItems.addAll(index + 1, addedItems)
+                        onRequestFocus(addedItems.last().id)
+                    }
+                }
+            } else {
+                val clean = parts.firstOrNull() ?: ""
+                checklistItems[index] = current.copy(text = clean)
+                // Só cria nova linha se tiver texto — sem texto, não passa para baixo
+                if (clean.isNotBlank()) {
+                    val nextItem = TaskItem()
+                    checklistItems.add(index + 1, nextItem)
+                    onRequestFocus(nextItem.id)
+                }
+            }
+        } else if (current.text != newText) {
+            checklistItems[index] = current.copy(text = newText)
+        }
+    }
+
+    fun removeItem(id: String) {
+        val index = resolveIndex(id)
+        if (index == -1) return
+        checklistItems.removeAt(index)
+        if (checklistItems.isEmpty()) {
+            onChecklistEmptied()
+        }
+    }
+
+    fun consumePendingFocus(id: String) {
+        onConsumeFocus(id)
+    }
+}
+
+@Composable
+internal fun PendingChecklistItemRow(
+    item: TaskItem,
+    shouldRequestFocus: Boolean,
+    actions: ChecklistActions,
+    textStyle: TextStyle,
+    cursorBrush: SolidColor,
+    textColor: Color,
+    mutedTextColor: Color,
+    visualTransformation: VisualTransformation,
+    onComposed: ((String) -> Unit)? = null
+) {
+    if (onComposed != null) {
+        SideEffect { onComposed(item.id) }
+    }
+    val focusRequester = remember(item.id) { FocusRequester() }
+    if (shouldRequestFocus) {
+        LaunchedEffect(item.id) {
+            focusRequester.requestFocus()
+            actions.consumePendingFocus(item.id)
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Quadradinho clicável para marcar como concluído (ignora item vazio)
+        IconButton(
+            onClick = { actions.toggleDone(item.id, markDone = true) },
+            modifier = Modifier.size(28.dp)
+        ) {
+            Icon(
+                Icons.Filled.CheckBoxOutlineBlank,
+                contentDescription = "Concluir",
+                tint = textColor,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        BasicTextField(
+            value = item.text,
+            onValueChange = { newText -> actions.updateText(item.id, newText) },
+            textStyle = textStyle,
+            visualTransformation = visualTransformation,
+            cursorBrush = cursorBrush,
+            modifier = Modifier
+                .weight(1f)
+                .focusRequester(focusRequester)
+            // Sem decorationBox: sem placeholder, só cursor piscando
+        )
+        IconButton(
+            onClick = { actions.removeItem(item.id) },
+            modifier = Modifier.size(24.dp)
+        ) {
+            Text("×", fontSize = 18.sp, color = mutedTextColor)
+        }
+    }
+}
+
+@Composable
+internal fun DoneChecklistItemRow(
+    item: TaskItem,
+    actions: ChecklistActions,
+    doneTextStyle: TextStyle,
+    mutedTextColor: Color,
+    onComposed: ((String) -> Unit)? = null
+) {
+    if (onComposed != null) {
+        SideEffect { onComposed(item.id) }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = { actions.toggleDone(item.id, markDone = false) },
+            modifier = Modifier.size(28.dp)
+        ) {
+            Icon(
+                Icons.Default.CheckBox,
+                contentDescription = "Reabrir",
+                tint = GreenBrand,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = item.text,
+            style = doneTextStyle,
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(
+            onClick = { actions.removeItem(item.id) },
+            modifier = Modifier.size(24.dp)
+        ) {
+            Text("×", fontSize = 18.sp, color = mutedTextColor)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorScreen(
@@ -525,7 +734,6 @@ fun EditorScreen(
     val checklistItems = remember { mutableStateListOf<TaskItem>() }
     var isChecklistMode by remember { mutableStateOf(false) }
     var pendingFocusItemId by remember { mutableStateOf<String?>(null) }
-    val itemFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val scrollState = rememberScrollState()
     val markdownVisualTransformation = remember { MarkdownVisualTransformation.SHARED }
 
@@ -1235,158 +1443,73 @@ fun EditorScreen(
                         HorizontalDivider(color = textColor.copy(alpha = 0.12f))
                         Spacer(modifier = Modifier.height(8.dp))
                     }
-                    // Modo Checklist Inteligente com reordenação ao concluir
-                    val pendingItems by remember { derivedStateOf { checklistItems.filter { !it.isDone } } }
-                    val doneItems by remember { derivedStateOf { checklistItems.filter { it.isDone } } }
+                    // Modo Checklist Inteligente com particionamento único, chaves estáveis e linhas puláveis
+                    val checklistPartition by remember {
+                        derivedStateOf { partitionChecklistItems(checklistItems) }
+                    }
+                    val checklistActions = remember(checklistItems) {
+                        ChecklistActions(
+                            checklistItems = checklistItems,
+                            indexByIdProvider = { checklistPartition.indexById },
+                            onRequestFocus = { itemId -> pendingFocusItemId = itemId },
+                            onConsumeFocus = { itemId ->
+                                if (pendingFocusItemId == itemId) {
+                                    pendingFocusItemId = null
+                                }
+                            },
+                            onChecklistEmptied = { isChecklistMode = false }
+                        )
+                    }
+                    val checklistItemTextStyle = remember(fontSize, textColor) {
+                        TextStyle(fontSize = fontSize.spSize.sp, color = textColor)
+                    }
+                    val checklistDoneTextStyle = remember(fontSize, mutedTextColor) {
+                        TextStyle(
+                            fontSize = fontSize.spSize.sp,
+                            color = mutedTextColor,
+                            textDecoration = TextDecoration.LineThrough
+                        )
+                    }
+                    val checklistCursorBrush = remember(textColor) { SolidColor(textColor) }
 
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         // Itens Pendentes — caixa quadrada (☐), cursor piscando com foco automático, sem texto placeholder, Enter cria próximo item
-                        pendingItems.forEach { item ->
+                        checklistPartition.pending.forEach { item ->
                             key(item.id) {
-                                val focusRequester = remember(item.id) {
-                                    itemFocusRequesters.getOrPut(item.id) { FocusRequester() }
-                                }
-                                LaunchedEffect(pendingFocusItemId) {
-                                    if (pendingFocusItemId == item.id) {
-                                        focusRequester.requestFocus()
-                                        pendingFocusItemId = null
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    // Quadradinho clicável para marcar como concluído (ignora item vazio)
-                                    IconButton(
-                                        onClick = {
-                                            if (item.text.isNotBlank()) {
-                                                val index = checklistItems.indexOfFirst { it.id == item.id }
-                                                if (index != -1) {
-                                                    checklistItems[index] = item.copy(isDone = true)
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(Icons.Filled.CheckBoxOutlineBlank, contentDescription = "Concluir", tint = textColor, modifier = Modifier.size(20.dp))
-                                    }
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    BasicTextField(
-                                        value = item.text,
-                                        onValueChange = { newText ->
-                                            if (newText.contains('\n')) {
-                                                val parts = newText.split('\n')
-                                                val index = checklistItems.indexOfFirst { it.id == item.id }
-                                                if (parts.size > 2 || (parts.size == 2 && parts[1].isNotEmpty())) {
-                                                    // Colagem de múltiplas linhas
-                                                    val nonEmpty = parts.filter { it.isNotBlank() }
-                                                    if (index != -1 && nonEmpty.isNotEmpty()) {
-                                                        checklistItems[index] = item.copy(text = nonEmpty.first())
-                                                        var insertAt = index + 1
-                                                        var lastAddedId: String? = null
-                                                        nonEmpty.drop(1).forEach { line ->
-                                                            val added = TaskItem(text = line)
-                                                            checklistItems.add(insertAt++, added)
-                                                            lastAddedId = added.id
-                                                        }
-                                                        if (lastAddedId != null) pendingFocusItemId = lastAddedId
-                                                    }
-                                                } else {
-                                                    val clean = parts.firstOrNull() ?: ""
-                                                    if (index != -1) {
-                                                        checklistItems[index] = item.copy(text = clean)
-                                                    }
-                                                    // Só cria nova linha se tiver texto — sem texto, não passa para baixo
-                                                    if (clean.isNotBlank()) {
-                                                        val nextItem = TaskItem()
-                                                        checklistItems.add(index + 1, nextItem)
-                                                        pendingFocusItemId = nextItem.id
-                                                    }
-                                                }
-                                            } else {
-                                                val index = checklistItems.indexOfFirst { it.id == item.id }
-                                                if (index != -1) {
-                                                    checklistItems[index] = item.copy(text = newText)
-                                                }
-                                            }
-                                        },
-                                        textStyle = TextStyle(
-                                            fontSize = fontSize.spSize.sp,
-                                            color = textColor
-                                        ),
-                                        visualTransformation = markdownVisualTransformation,
-                                        cursorBrush = SolidColor(textColor),
-                                        modifier = Modifier.weight(1f).focusRequester(focusRequester)
-                                        // Sem decorationBox: sem placeholder, só cursor piscando
-                                    )
-                                    IconButton(
-                                        onClick = {
-                                            checklistItems.removeAll { it.id == item.id }
-                                            itemFocusRequesters.remove(item.id)
-                                            if (checklistItems.isEmpty()) {
-                                                isChecklistMode = false
-                                            }
-                                        },
-                                        modifier = Modifier.size(24.dp)
-                                    ) {
-                                        Text("×", fontSize = 18.sp, color = mutedTextColor)
-                                    }
-                                }
+                                PendingChecklistItemRow(
+                                    item = item,
+                                    shouldRequestFocus = pendingFocusItemId == item.id,
+                                    actions = checklistActions,
+                                    textStyle = checklistItemTextStyle,
+                                    cursorBrush = checklistCursorBrush,
+                                    textColor = textColor,
+                                    mutedTextColor = mutedTextColor,
+                                    visualTransformation = markdownVisualTransformation
+                                )
                             }
                         }
 
                         // SEM botão "Adicionar item" — itens novos criados com Enter no último item
 
                         // Itens Concluídos (reordenados lá embaixo)
-                        if (doneItems.isNotEmpty()) {
+                        if (checklistPartition.done.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = "Concluídas · ${doneItems.size}",
+                                text = "Concluídas · ${checklistPartition.done.size}",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = mutedTextColor
                             )
                             Spacer(modifier = Modifier.height(4.dp))
 
-                            doneItems.forEach { item ->
+                            checklistPartition.done.forEach { item ->
                                 key(item.id) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        IconButton(
-                                            onClick = {
-                                                // Ao desmarcar, sobe de volta para os itens pendentes
-                                                val index = checklistItems.indexOfFirst { it.id == item.id }
-                                                if (index != -1) {
-                                                    checklistItems[index] = item.copy(isDone = false)
-                                                }
-                                            },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
-                                            Icon(Icons.Default.CheckBox, contentDescription = "Reabrir", tint = GreenBrand, modifier = Modifier.size(20.dp))
-                                        }
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = item.text,
-                                            fontSize = fontSize.spSize.sp,
-                                            color = mutedTextColor,
-                                            textDecoration = TextDecoration.LineThrough,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        IconButton(
-                                            onClick = {
-                                                checklistItems.removeAll { it.id == item.id }
-                                                itemFocusRequesters.remove(item.id)
-                                                if (checklistItems.isEmpty()) {
-                                                    isChecklistMode = false
-                                                }
-                                            },
-                                            modifier = Modifier.size(24.dp)
-                                        ) {
-                                            Text("×", fontSize = 18.sp, color = mutedTextColor)
-                                        }
-                                    }
+                                    DoneChecklistItemRow(
+                                        item = item,
+                                        actions = checklistActions,
+                                        doneTextStyle = checklistDoneTextStyle,
+                                        mutedTextColor = mutedTextColor
+                                    )
                                 }
                             }
                         }

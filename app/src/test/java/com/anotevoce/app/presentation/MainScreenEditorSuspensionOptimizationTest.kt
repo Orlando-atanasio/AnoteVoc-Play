@@ -80,11 +80,12 @@ class MainScreenEditorSuspensionOptimizationTest {
     private fun pumpMainLooperUntil(timeoutMs: Long = 2_000L, predicate: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            ShadowLooper.idleMainLooper()
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+            ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS)
             if (predicate()) return
             Thread.sleep(10L)
         }
-        ShadowLooper.idleMainLooper()
+        ShadowLooper.idleMainLooper(16, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     @Test
