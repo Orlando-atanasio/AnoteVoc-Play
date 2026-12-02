@@ -694,6 +694,7 @@ fun EditorScreen(
     initialContent: String = "",
     recoveryDraftId: String? = null,
     recoveryAsCopy: Boolean = false,
+    availableFolders: List<Folder>? = null,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -728,7 +729,25 @@ fun EditorScreen(
     var showCreateFolderDialogInEditor by remember { mutableStateOf(false) }
     var newFolderNameInEditor by remember { mutableStateOf("") }
 
-    val folders by app.notesRepository.getActiveFolders().collectAsState(initial = emptyList())
+    var hasCreatedFolderInEditor by remember { mutableStateOf(false) }
+    val shouldCollectFoldersInEditor = availableFolders == null ||
+        hasCreatedFolderInEditor ||
+        (noteFolderId != null && availableFolders.none { it.id == noteFolderId })
+    val activeFoldersFlowInEditor = remember(app) { app.notesRepository.getActiveFolders() }
+    val collectedFoldersInEditor by produceState(
+        initialValue = availableFolders ?: emptyList(),
+        key1 = shouldCollectFoldersInEditor,
+        key2 = activeFoldersFlowInEditor
+    ) {
+        if (shouldCollectFoldersInEditor) {
+            activeFoldersFlowInEditor.collect { value = it }
+        }
+    }
+    val folders = if (shouldCollectFoldersInEditor) {
+        collectedFoldersInEditor
+    } else {
+        availableFolders
+    }
 
     // Checklist interativo
     val checklistItems = remember { mutableStateListOf<TaskItem>() }
@@ -1853,6 +1872,7 @@ fun EditorScreen(
                                 val result = app.notesRepository.createFolder(newFolderNameInEditor)
                                 if (result.isSuccess) {
                                     val newId = result.getOrNull()
+                                    hasCreatedFolderInEditor = true
                                     noteFolderId = newId
                                     notifySessionChanged(immediate = true)
                                     newFolderNameInEditor = ""

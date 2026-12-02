@@ -71,6 +71,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -183,6 +184,7 @@ internal fun rememberOnDemandGridPaperPainterLookup(
 @Composable
 fun MainScreen(
     app: AnoteVoceApp,
+    currentTheme: String = "day",
     sharedNote: Pair<String, String>? = null,
     onClearSharedNote: () -> Unit = {},
     startupRecoveryNotice: String? = null,
@@ -205,10 +207,6 @@ fun MainScreen(
     var recoveryDraftIdForEditor by remember { mutableStateOf<String?>(null) }
     var recoveryAsCopyForEditor by remember { mutableStateOf(false) }
     var snoozedRecoveryDraftIds by remember { mutableStateOf(setOf<String>()) }
-
-    // Busca de pastas na gaveta lateral
-    var isDrawerSearchVisible by remember { mutableStateOf(false) }
-    var drawerFolderQuery by remember { mutableStateOf("") }
 
     LaunchedEffect(startupRecoveryNotice) {
         if (!startupRecoveryNotice.isNullOrBlank()) {
@@ -236,7 +234,6 @@ fun MainScreen(
     val deletedNotesFlow = remember(app) { app.notesRepository.getDeletedNotes() }
     val recoverableDraftsFlow = remember(app) { app.notesRepository.observeRecoverableDrafts() }
     val viewModeFlow = remember(app) { app.userPreferencesRepository.viewMode }
-    val themeFlow = remember(app) { app.userPreferencesRepository.theme }
 
     var isRecoverySnapshotFresh by remember { mutableStateOf(true) }
     LaunchedEffect(isEditorVisible) {
@@ -292,15 +289,6 @@ fun MainScreen(
         active = !isEditorVisible,
         initial = "list"
     )
-    val currentTheme by collectStateWhileActive(
-        flow = themeFlow,
-        active = !isEditorVisible,
-        initial = "day"
-    )
-
-    val visibleFolders = remember(folders, drawerFolderQuery) {
-        AppSearch.searchActiveFolders(folders, drawerFolderQuery)
-    }
 
     val notes = remember(activeView, activeFolderId, allActiveNotes, pinnedNotes, deletedNotes) {
         when {
@@ -319,18 +307,6 @@ fun MainScreen(
         isSearchOpen = false
         searchQuery = ""
         isSearchFiltering = false
-    }
-
-    fun closeDrawerSearch() {
-        isDrawerSearchVisible = false
-        drawerFolderQuery = ""
-    }
-
-    // Fecha e limpa a busca de pastas sempre que a gaveta lateral for fechada
-    LaunchedEffect(drawerState.isClosed) {
-        if (drawerState.isClosed) {
-            closeDrawerSearch()
-        }
     }
 
     // Fecha e limpa a busca de notas ao trocar de área/pasta ou entrar em Apagados
@@ -419,11 +395,9 @@ fun MainScreen(
     }
 
     var showNewFolderDialog by remember { mutableStateOf(false) }
-    var newFolderName by remember { mutableStateOf("") }
 
     var showRenameFolderDialog by remember { mutableStateOf(false) }
     var folderToRename by remember { mutableStateOf<Folder?>(null) }
-    var renameFolderName by remember { mutableStateOf("") }
 
     var showDeleteFolderDialog by remember { mutableStateOf(false) }
     var folderToDelete by remember { mutableStateOf<Folder?>(null) }
@@ -432,9 +406,6 @@ fun MainScreen(
     var trashNoteSelectedForAction by remember { mutableStateOf<Note?>(null) }
 
     var showBackupDialog by remember { mutableStateOf(false) }
-    var backupPassword by remember { mutableStateOf("") }
-    var restorePassword by remember { mutableStateOf("") }
-    var restorePasswordError by remember { mutableStateOf<String?>(null) }
     var showRestorePasswordDialog by remember { mutableStateOf(false) }
     var showRestoreConfirmDialog by remember { mutableStateOf(false) }
     var pendingRestoreContent by remember { mutableStateOf("") }
@@ -498,8 +469,6 @@ fun MainScreen(
                     pendingRestoreContent = content
                     pendingRestoreHeader = header
                     pendingRestoreDraftCount = draftCount
-                    restorePassword = ""
-                    restorePasswordError = null
 
                     if (header.encrypted) {
                         showRestorePasswordDialog = true
@@ -520,14 +489,11 @@ fun MainScreen(
     if (showBackupDialog) {
         BackupLocalDialog(
             exportStateFlow = app.backupExportCoordinator.state,
-            backupPassword = backupPassword,
-            onBackupPasswordChange = { backupPassword = it },
             onSaveClick = { password ->
                 scope.launch {
                     when (val result = app.backupExportCoordinator.prepareSaveExport(password)) {
                         is BackupExportPrepareResult.ReadyToPickDestination -> {
                             showBackupDialog = false
-                            backupPassword = ""
                             try {
                                 createBackupFileLauncher.launch(result.fileName)
                             } catch (e: CancellationException) {
@@ -562,7 +528,6 @@ fun MainScreen(
                     when (result) {
                         BackupExportShareResult.Launched -> {
                             showBackupDialog = false
-                            backupPassword = ""
                         }
                         BackupExportShareResult.AlreadyInProgress -> Unit
                         is BackupExportShareResult.Failure -> {
@@ -664,117 +629,34 @@ fun MainScreen(
     }
 
     if (showRestorePasswordDialog) {
-        AlertDialog(
-            onDismissRequest = {
-                if (!isRestoreRunning) {
-                    showRestorePasswordDialog = false
-                    restorePassword = ""
-                    restorePasswordError = null
-                    pendingRestoreContent = ""
-                    pendingRestoreHeader = null
+        RestorePasswordDialog(
+            pendingRestoreDraftCount = pendingRestoreDraftCount,
+            onRestore = { password ->
+                withContext(Dispatchers.IO) {
+                    app.backupRestoreCoordinator.restoreSafely(pendingRestoreContent, password)
                 }
             },
-            title = { Text("Backup Criptografado") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Este backup está protegido por senha. Um backup preventivo será criado antes de substituir suas anotações, pastas e configurações.",
-                        fontSize = 13.sp
-                    )
-                    if (pendingRestoreDraftCount > 0) {
-                        Text(
-                            "Aviso: $pendingRestoreDraftCount ${if (pendingRestoreDraftCount == 1) "rascunho local pendente será preservado" else "rascunhos locais pendentes serão preservados"}.",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    OutlinedTextField(
-                        value = restorePassword,
-                        onValueChange = {
-                            restorePassword = it
-                            restorePasswordError = null
-                        },
-                        label = { Text("Senha do backup") },
-                        singleLine = true,
-                        enabled = !isRestoreRunning,
-                        isError = restorePasswordError != null,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("restore_password_input")
-                    )
-                    if (restorePasswordError != null) {
-                        Text(
-                            text = restorePasswordError!!,
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 12.sp
-                        )
-                    }
-                    if (isRestoreRunning) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-                }
+            onSuccess = { result ->
+                showRestorePasswordDialog = false
+                pendingRestoreContent = ""
+                pendingRestoreHeader = null
+                Toast.makeText(
+                    context,
+                    formatRestoreSuccessMessage(result),
+                    Toast.LENGTH_LONG
+                ).show()
             },
-            confirmButton = {
-                Button(
-                    enabled = !isRestoreRunning,
-                    onClick = {
-                        if (restorePassword.isEmpty()) {
-                            restorePasswordError = "Digite a senha para descriptografar o backup."
-                            return@Button
-                        }
-                        scope.launch {
-                            isRestoreRunning = true
-                            val result = withContext(Dispatchers.IO) {
-                                app.backupRestoreCoordinator.restoreSafely(pendingRestoreContent, restorePassword)
-                            }
-                            isRestoreRunning = false
-                            when (result) {
-                                is SafeRestoreResult.Success -> {
-                                    showRestorePasswordDialog = false
-                                    restorePassword = ""
-                                    restorePasswordError = null
-                                    pendingRestoreContent = ""
-                                    pendingRestoreHeader = null
-                                    Toast.makeText(
-                                        context,
-                                        formatRestoreSuccessMessage(result),
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                                is SafeRestoreResult.Failure -> {
-                                    if (result.stage == RestoreStage.VALIDATION &&
-                                        result.cause is BackupValidationException.InvalidPasswordOrAuth
-                                    ) {
-                                        restorePasswordError = result.userMessage
-                                    } else {
-                                        showRestorePasswordDialog = false
-                                        restorePassword = ""
-                                        restorePasswordError = null
-                                        pendingRestoreContent = ""
-                                        pendingRestoreHeader = null
-                                        restoreFeedbackTitle = "Restauração Não Concluída"
-                                        restoreFeedbackMessage = result.userMessage
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    modifier = Modifier.testTag("confirm_decrypt_restore_button")
-                ) { Text("Descriptografar e Restaurar") }
+            onTerminalFailure = { userMessage ->
+                showRestorePasswordDialog = false
+                pendingRestoreContent = ""
+                pendingRestoreHeader = null
+                restoreFeedbackTitle = "Restauração Não Concluída"
+                restoreFeedbackMessage = userMessage
             },
-            dismissButton = {
-                TextButton(
-                    enabled = !isRestoreRunning,
-                    onClick = {
-                        showRestorePasswordDialog = false
-                        restorePassword = ""
-                        restorePasswordError = null
-                        pendingRestoreContent = ""
-                        pendingRestoreHeader = null
-                    }
-                ) { Text("Cancelar") }
+            onDismiss = {
+                showRestorePasswordDialog = false
+                pendingRestoreContent = ""
+                pendingRestoreHeader = null
             }
         )
     }
@@ -920,342 +802,63 @@ fun MainScreen(
         ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet(
-                modifier = Modifier.width(320.dp),
-                drawerContainerColor = MaterialTheme.colorScheme.surface
-            ) {
-                // Header Drawer sem X, com Logo Oficial, AnoteVocê (Você em verde) e Lupa/Engrenagem/Lixeira no topo
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_launcher),
-                            contentDescription = "Logo AnoteVocê",
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Column {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = "Anote",
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Você",
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = GreenBrand
-                                )
-                            }
-                            Text(
-                                text = "Seu espaço, do seu jeito.",
-                                fontSize = 10.sp,
-                                color = LightMuted
-                            )
-                        }
-                    }
-
-                    // Ações no cabeçalho: Lupa, Engrenagem, Lixeira (tamanho aumentado mantendo o encaixe)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            onClick = {
-                                if (isDrawerSearchVisible) {
-                                    drawerFolderQuery = ""
-                                }
-                                isDrawerSearchVisible = !isDrawerSearchVisible
-                            },
-                            modifier = Modifier
-                                .size(38.dp)
-                                .testTag("drawer_folder_search_toggle")
-                        ) {
-                            Icon(Icons.Default.Search, contentDescription = "Pesquisar pasta", tint = LightMuted, modifier = Modifier.size(23.dp))
-                        }
-                        IconButton(
-                            onClick = {
-                                closeDrawerSearch()
-                                closeNoteSearch()
-                                scope.launch { drawerState.close() }
-                                activeView = "settings"
-                            },
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Icon(Icons.Default.Settings, contentDescription = "Configurações", tint = LightMuted, modifier = Modifier.size(23.dp))
-                        }
-                        IconButton(
-                            onClick = {
-                                closeDrawerSearch()
-                                closeNoteSearch()
-                                scope.launch { drawerState.close() }
-                                activeView = "trash"
-                                activeFolderId = null
-                            },
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Apagados", tint = LightMuted, modifier = Modifier.size(23.dp))
-                        }
-                    }
+            MainNavigationDrawerContent(
+                drawerState = drawerState,
+                folders = folders,
+                activeView = activeView,
+                activeFolderId = activeFolderId,
+                allActiveNotesCount = allActiveNotes.size,
+                pinnedNotesCount = pinnedNotes.size,
+                folderNoteCounts = folderNoteCounts,
+                onOpenSettings = {
+                    closeNoteSearch()
+                    scope.launch { drawerState.close() }
+                    activeView = "settings"
+                },
+                onOpenTrash = {
+                    closeNoteSearch()
+                    scope.launch { drawerState.close() }
+                    activeView = "trash"
+                    activeFolderId = null
+                },
+                onSelectAll = {
+                    closeNoteSearch()
+                    activeView = "all"
+                    activeFolderId = null
+                    scope.launch { drawerState.close() }
+                },
+                onSelectPinned = {
+                    closeNoteSearch()
+                    activeView = "pinned"
+                    activeFolderId = null
+                    scope.launch { drawerState.close() }
+                },
+                onSelectFolder = { folder ->
+                    closeNoteSearch()
+                    activeFolderId = folder.id
+                    activeView = "folder:${folder.id}"
+                    scope.launch { drawerState.close() }
+                },
+                onRenameFolder = { folder ->
+                    folderToRename = folder
+                    showRenameFolderDialog = true
+                },
+                onDeleteFolder = { folder ->
+                    folderToDelete = folder
+                    showDeleteFolderDialog = true
+                },
+                onOpenPro = {
+                    closeNoteSearch()
+                    activeView = "pro"
+                    scope.launch { drawerState.close() }
+                },
+                onNewFolder = { showNewFolderDialog = true },
+                onCreateNewNote = {
+                    targetFolderForNewNote = activeFolderId
+                    isCreatingNewNote = true
+                    scope.launch { drawerState.close() }
                 }
-
-                // Campo expansível para buscar pastas (aparece ao tocar na lupa)
-                if (isDrawerSearchVisible) {
-                    OutlinedTextField(
-                        value = drawerFolderQuery,
-                        onValueChange = { drawerFolderQuery = it },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
-                            .testTag("drawer_folder_search_input"),
-                        placeholder = { Text("Pesquisar pasta...", fontSize = 12.sp) },
-                        leadingIcon = {
-                            Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = LightMuted)
-                        },
-                        trailingIcon = {
-                            if (drawerFolderQuery.isNotEmpty()) {
-                                IconButton(
-                                    onClick = { drawerFolderQuery = "" },
-                                    modifier = Modifier.testTag("drawer_folder_search_clear")
-                                ) {
-                                    Icon(Icons.Default.Close, contentDescription = "Limpar", modifier = Modifier.size(14.dp))
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(10.dp)
-                    )
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(top = 4.dp))
-
-                // Lista de Navegação
-                LazyColumn(
-                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
-                ) {
-                    item {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        NavigationDrawerItem(
-                            icon = { Icon(Icons.AutoMirrored.Filled.Notes, contentDescription = null) },
-                            label = { Text("Todas no meu phone") },
-                            badge = {
-                                Text(
-                                    text = "${allActiveNotes.size}",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = LightMuted
-                                )
-                            },
-                            selected = activeView == "all" && activeFolderId == null,
-                            onClick = {
-                                closeDrawerSearch()
-                                closeNoteSearch()
-                                activeView = "all"
-                                activeFolderId = null
-                                scope.launch { drawerState.close() }
-                            }
-                        )
-                    }
-                    item {
-                        NavigationDrawerItem(
-                            icon = { Icon(Icons.Default.PushPin, contentDescription = null) },
-                            label = { Text("Fixadas") },
-                            badge = {
-                                if (pinnedNotes.isNotEmpty()) {
-                                    Text(
-                                        text = "${pinnedNotes.size}",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = LightMuted
-                                    )
-                                }
-                            },
-                            selected = activeView == "pinned",
-                            onClick = {
-                                closeDrawerSearch()
-                                closeNoteSearch()
-                                activeView = "pinned"
-                                activeFolderId = null
-                                scope.launch { drawerState.close() }
-                            }
-                        )
-                    }
-
-
-                    item {
-                        Text(
-                            "MINHAS PASTAS (${visibleFolders.size})",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = LightMuted,
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-                    items(visibleFolders, key = { it.id }) { folder ->
-                        var showFolderMenu by remember { mutableStateOf(false) }
-                        NavigationDrawerItem(
-                            icon = { Icon(Icons.Outlined.Folder, contentDescription = null) },
-                            label = { Text(folder.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            selected = activeFolderId == folder.id,
-                            onClick = {
-                                closeDrawerSearch()
-                                closeNoteSearch()
-                                activeFolderId = folder.id
-                                activeView = "folder:${folder.id}"
-                                scope.launch { drawerState.close() }
-                            },
-                            badge = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "${folderNoteCounts[folder.id] ?: 0}",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = LightMuted
-                                    )
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Box {
-                                        IconButton(
-                                            onClick = { showFolderMenu = true },
-                                            modifier = Modifier.size(30.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.MoreVert,
-                                                contentDescription = "Opções da pasta",
-                                                modifier = Modifier.size(16.dp),
-                                                tint = LightMuted
-                                            )
-                                        }
-                                        DropdownMenu(
-                                            expanded = showFolderMenu,
-                                            onDismissRequest = { showFolderMenu = false }
-                                        ) {
-                                        DropdownMenuItem(
-                                            text = { Text("Renomear pasta") },
-                                            leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                                            onClick = {
-                                                showFolderMenu = false
-                                                folderToRename = folder
-                                                renameFolderName = folder.name
-                                                showRenameFolderDialog = true
-                                            }
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Excluir pasta", color = MaterialTheme.colorScheme.error) },
-                                            leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp)) },
-                                            onClick = {
-                                                showFolderMenu = false
-                                                folderToDelete = folder
-                                                showDeleteFolderDialog = true
-                                            }
-                                        )
-                                        }
-                                    }
-                                }
-                            }
-                        )
-                    }
-                    if (visibleFolders.isEmpty() && drawerFolderQuery.isNotBlank()) {
-                        item(key = "drawer_empty_folder_search") {
-                            Text(
-                                text = "Nenhuma pasta encontrada",
-                                fontSize = 12.sp,
-                                color = LightMuted,
-                                modifier = Modifier
-                                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                                    .testTag("drawer_empty_folder_search")
-                            )
-                        }
-                    }
-                }
-
-                // Rodapé fixo com Conhecer AnoteVocê Pro e Nova Nota
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                closeDrawerSearch()
-                                closeNoteSearch()
-                                activeView = "pro"
-                                scope.launch { drawerState.close() }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ProGold, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "Conhecer AnoteVocê Pro",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Surface(
-                            onClick = { showNewFolderDialog = true },
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color.Transparent
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(CircleShape)
-                                        .background(DarkBrand)
-                                        .border(1.5.dp, GreenBrand, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        Icons.Default.Add,
-                                        contentDescription = "Criar pasta",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("${folders.size} pastas", fontSize = 12.sp, color = LightMuted)
-                            }
-                        }
-
-                        Button(
-                            onClick = {
-                                targetFolderForNewNote = activeFolderId
-                                isCreatingNewNote = true
-                                scope.launch { drawerState.close() }
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = DarkBrand,
-                                contentColor = GreenBrand
-                            ),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Nova nota", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
+            )
         }
     ) {
         Scaffold(
@@ -1704,6 +1307,7 @@ fun MainScreen(
                     initialContent = if (editingNoteId == null) sharedContent else "",
                     recoveryDraftId = recoveryDraftIdForEditor,
                     recoveryAsCopy = recoveryAsCopyForEditor,
+                    availableFolders = folders,
                     onClose = {
                         editingNoteId = null
                         isCreatingNewNote = false
@@ -1814,76 +1418,38 @@ fun MainScreen(
 
     // Diálogo Nova Pasta
     if (showNewFolderDialog) {
-        AlertDialog(
-            onDismissRequest = { showNewFolderDialog = false },
-            title = { Text("Uma pasta nova") },
-            text = {
-                OutlinedTextField(
-                    value = newFolderName,
-                    onValueChange = { newFolderName = it },
-                    placeholder = { Text("Nome da pasta") },
-                    singleLine = true
-                )
+        NewFolderDialog(
+            onCreateFolder = { name -> app.notesRepository.createFolder(name) },
+            onFolderCreated = { newId ->
+                showNewFolderDialog = false
+                if (sharedTitle.isNotBlank() || sharedContent.isNotBlank()) {
+                    recoveryDraftIdForEditor = null
+                    recoveryAsCopyForEditor = false
+                    targetFolderForNewNote = newId
+                    isCreatingNewNote = true
+                }
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val res = app.notesRepository.createFolder(newFolderName)
-                            if (res.isSuccess) {
-                                val newId = res.getOrNull()
-                                newFolderName = ""
-                                showNewFolderDialog = false
-                                if (sharedTitle.isNotBlank() || sharedContent.isNotBlank()) {
-                                    recoveryDraftIdForEditor = null
-                                    recoveryAsCopyForEditor = false
-                                    targetFolderForNewNote = newId
-                                    isCreatingNewNote = true
-                                }
-                            } else {
-                                Toast.makeText(context, res.exceptionOrNull()?.message ?: "Erro ao criar pasta", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                ) { Text("Criar pasta") }
+            onError = { message ->
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
             },
-            dismissButton = {
-                TextButton(onClick = { showNewFolderDialog = false }) { Text("Cancelar") }
-            }
+            onDismiss = { showNewFolderDialog = false }
         )
     }
 
     // Diálogo Renomear Pasta
-    if (showRenameFolderDialog && folderToRename != null) {
-        AlertDialog(
-            onDismissRequest = { showRenameFolderDialog = false },
-            title = { Text("Renomear pasta") },
-            text = {
-                OutlinedTextField(
-                    value = renameFolderName,
-                    onValueChange = { renameFolderName = it },
-                    placeholder = { Text("Nome da pasta") },
-                    singleLine = true
-                )
+    val renameTarget = folderToRename
+    if (showRenameFolderDialog && renameTarget != null) {
+        RenameFolderDialog(
+            folder = renameTarget,
+            onRenameFolder = { id, newName -> app.notesRepository.renameFolder(id, newName) },
+            onRenamed = {
+                showRenameFolderDialog = false
+                folderToRename = null
             },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val res = app.notesRepository.renameFolder(folderToRename!!.id, renameFolderName)
-                            if (res.isSuccess) {
-                                showRenameFolderDialog = false
-                                folderToRename = null
-                            } else {
-                                Toast.makeText(context, res.exceptionOrNull()?.message ?: "Erro ao renomear pasta", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                ) { Text("Salvar") }
+            onError = { message ->
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
             },
-            dismissButton = {
-                TextButton(onClick = { showRenameFolderDialog = false }) { Text("Cancelar") }
-            }
+            onDismiss = { showRenameFolderDialog = false }
         )
     }
 
@@ -2652,10 +2218,546 @@ fun ProScreen(onBack: () -> Unit) {
 }
 
 @Composable
+internal fun MainNavigationDrawerContent(
+    drawerState: DrawerState,
+    folders: List<Folder>,
+    activeView: String,
+    activeFolderId: String?,
+    allActiveNotesCount: Int,
+    pinnedNotesCount: Int,
+    folderNoteCounts: Map<String?, Int>,
+    onOpenSettings: () -> Unit,
+    onOpenTrash: () -> Unit,
+    onSelectAll: () -> Unit,
+    onSelectPinned: () -> Unit,
+    onSelectFolder: (Folder) -> Unit,
+    onRenameFolder: (Folder) -> Unit,
+    onDeleteFolder: (Folder) -> Unit,
+    onOpenPro: () -> Unit,
+    onNewFolder: () -> Unit,
+    onCreateNewNote: () -> Unit
+) {
+    var isDrawerSearchVisible by remember { mutableStateOf(false) }
+    var drawerFolderQuery by remember { mutableStateOf("") }
+
+    fun closeDrawerSearch() {
+        isDrawerSearchVisible = false
+        drawerFolderQuery = ""
+    }
+
+    // Fecha e limpa a busca de pastas sempre que a gaveta lateral for fechada, sem ler drawerState.isClosed na composição
+    LaunchedEffect(drawerState) {
+        snapshotFlow { drawerState.isClosed }
+            .distinctUntilChanged()
+            .collect { isClosed ->
+                if (isClosed) {
+                    closeDrawerSearch()
+                }
+            }
+    }
+
+    val visibleFolders = remember(folders, drawerFolderQuery) {
+        AppSearch.searchActiveFolders(folders, drawerFolderQuery)
+    }
+
+    ModalDrawerSheet(
+        modifier = Modifier.width(320.dp),
+        drawerContainerColor = MaterialTheme.colorScheme.surface
+    ) {
+        // Header Drawer sem X, com Logo Oficial, AnoteVocê (Você em verde) e Lupa/Engrenagem/Lixeira no topo
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_launcher),
+                    contentDescription = "Logo AnoteVocê",
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Anote",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Você",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = GreenBrand
+                        )
+                    }
+                    Text(
+                        text = "Seu espaço, do seu jeito.",
+                        fontSize = 10.sp,
+                        color = LightMuted
+                    )
+                }
+            }
+
+            // Ações no cabeçalho: Lupa, Engrenagem, Lixeira (tamanho aumentado mantendo o encaixe)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = {
+                        if (isDrawerSearchVisible) {
+                            drawerFolderQuery = ""
+                        }
+                        isDrawerSearchVisible = !isDrawerSearchVisible
+                    },
+                    modifier = Modifier
+                        .size(38.dp)
+                        .testTag("drawer_folder_search_toggle")
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = "Pesquisar pasta", tint = LightMuted, modifier = Modifier.size(23.dp))
+                }
+                IconButton(
+                    onClick = {
+                        closeDrawerSearch()
+                        onOpenSettings()
+                    },
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(Icons.Default.Settings, contentDescription = "Configurações", tint = LightMuted, modifier = Modifier.size(23.dp))
+                }
+                IconButton(
+                    onClick = {
+                        closeDrawerSearch()
+                        onOpenTrash()
+                    },
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = "Apagados", tint = LightMuted, modifier = Modifier.size(23.dp))
+                }
+            }
+        }
+
+        // Campo expansível para buscar pastas (aparece ao tocar na lupa)
+        if (isDrawerSearchVisible) {
+            OutlinedTextField(
+                value = drawerFolderQuery,
+                onValueChange = { drawerFolderQuery = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("drawer_folder_search_input"),
+                placeholder = { Text("Pesquisar pasta...", fontSize = 12.sp) },
+                leadingIcon = {
+                    Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = LightMuted)
+                },
+                trailingIcon = {
+                    if (drawerFolderQuery.isNotEmpty()) {
+                        IconButton(
+                            onClick = { drawerFolderQuery = "" },
+                            modifier = Modifier.testTag("drawer_folder_search_clear")
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Limpar", modifier = Modifier.size(14.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(10.dp)
+            )
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), modifier = Modifier.padding(top = 4.dp))
+
+        // Lista de Navegação
+        LazyColumn(
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+        ) {
+            item {
+                Spacer(modifier = Modifier.height(6.dp))
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.AutoMirrored.Filled.Notes, contentDescription = null) },
+                    label = { Text("Todas no meu phone") },
+                    badge = {
+                        Text(
+                            text = "$allActiveNotesCount",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LightMuted
+                        )
+                    },
+                    selected = activeView == "all" && activeFolderId == null,
+                    onClick = {
+                        closeDrawerSearch()
+                        onSelectAll()
+                    }
+                )
+            }
+            item {
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Default.PushPin, contentDescription = null) },
+                    label = { Text("Fixadas") },
+                    badge = {
+                        if (pinnedNotesCount > 0) {
+                            Text(
+                                text = "$pinnedNotesCount",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = LightMuted
+                            )
+                        }
+                    },
+                    selected = activeView == "pinned",
+                    onClick = {
+                        closeDrawerSearch()
+                        onSelectPinned()
+                    }
+                )
+            }
+
+            item {
+                Text(
+                    "MINHAS PASTAS (${visibleFolders.size})",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = LightMuted,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+            items(visibleFolders, key = { it.id }) { folder ->
+                var showFolderMenu by remember { mutableStateOf(false) }
+                NavigationDrawerItem(
+                    icon = { Icon(Icons.Outlined.Folder, contentDescription = null) },
+                    label = { Text(folder.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    selected = activeFolderId == folder.id,
+                    onClick = {
+                        closeDrawerSearch()
+                        onSelectFolder(folder)
+                    },
+                    badge = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "${folderNoteCounts[folder.id] ?: 0}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = LightMuted
+                            )
+                            Spacer(modifier = Modifier.width(2.dp))
+                            Box {
+                                IconButton(
+                                    onClick = { showFolderMenu = true },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.MoreVert,
+                                        contentDescription = "Opções da pasta",
+                                        modifier = Modifier.size(16.dp),
+                                        tint = LightMuted
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showFolderMenu,
+                                    onDismissRequest = { showFolderMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Renomear pasta") },
+                                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showFolderMenu = false
+                                            onRenameFolder(folder)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Excluir pasta", color = MaterialTheme.colorScheme.error) },
+                                        leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp)) },
+                                        onClick = {
+                                            showFolderMenu = false
+                                            onDeleteFolder(folder)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+            if (visibleFolders.isEmpty() && drawerFolderQuery.isNotBlank()) {
+                item(key = "drawer_empty_folder_search") {
+                    Text(
+                        text = "Nenhuma pasta encontrada",
+                        fontSize = 12.sp,
+                        color = LightMuted,
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                            .testTag("drawer_empty_folder_search")
+                    )
+                }
+            }
+        }
+
+        // Rodapé fixo com Conhecer AnoteVocê Pro e Nova Nota
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable {
+                        closeDrawerSearch()
+                        onOpenPro()
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = ProGold, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Conhecer AnoteVocê Pro",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    onClick = onNewFolder,
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.Transparent
+                ) {
+                    Row(
+                        modifier = Modifier.padding(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(DarkBrand)
+                                .border(1.5.dp, GreenBrand, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = "Criar pasta",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("${folders.size} pastas", fontSize = 12.sp, color = LightMuted)
+                    }
+                }
+
+                Button(
+                    onClick = onCreateNewNote,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = DarkBrand,
+                        contentColor = GreenBrand
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Nova nota", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NewFolderDialog(
+    onCreateFolder: suspend (String) -> Result<String>,
+    onFolderCreated: (String?) -> Unit,
+    onError: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var newFolderName by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Uma pasta nova") },
+        text = {
+            OutlinedTextField(
+                value = newFolderName,
+                onValueChange = { newFolderName = it },
+                placeholder = { Text("Nome da pasta") },
+                singleLine = true
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    scope.launch {
+                        val res = onCreateFolder(newFolderName)
+                        if (res.isSuccess) {
+                            newFolderName = ""
+                            onFolderCreated(res.getOrNull())
+                        } else {
+                            onError(res.exceptionOrNull()?.message ?: "Erro ao criar pasta")
+                        }
+                    }
+                }
+            ) { Text("Criar pasta") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancelar") }
+        }
+    )
+}
+
+@Composable
+private fun RenameFolderDialog(
+    folder: Folder,
+    onRenameFolder: suspend (String, String) -> Result<Unit>,
+    onRenamed: () -> Unit,
+    onError: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var renameFolderName by remember(folder.id) { mutableStateOf(folder.name) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Renomear pasta") },
+        text = {
+            OutlinedTextField(
+                value = renameFolderName,
+                onValueChange = { renameFolderName = it },
+                placeholder = { Text("Nome da pasta") },
+                singleLine = true
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    scope.launch {
+                        val res = onRenameFolder(folder.id, renameFolderName)
+                        if (res.isSuccess) {
+                            onRenamed()
+                        } else {
+                            onError(res.exceptionOrNull()?.message ?: "Erro ao renomear pasta")
+                        }
+                    }
+                }
+            ) { Text("Salvar") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancelar") }
+        }
+    )
+}
+
+@Composable
+private fun RestorePasswordDialog(
+    pendingRestoreDraftCount: Int,
+    onRestore: suspend (String) -> SafeRestoreResult,
+    onSuccess: (SafeRestoreResult.Success) -> Unit,
+    onTerminalFailure: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var restorePassword by remember { mutableStateOf("") }
+    var restorePasswordError by remember { mutableStateOf<String?>(null) }
+    var isRestoreRunning by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isRestoreRunning) {
+                onDismiss()
+            }
+        },
+        title = { Text("Backup Criptografado") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Este backup está protegido por senha. Um backup preventivo será criado antes de substituir suas anotações, pastas e configurações.",
+                    fontSize = 13.sp
+                )
+                if (pendingRestoreDraftCount > 0) {
+                    Text(
+                        "Aviso: $pendingRestoreDraftCount ${if (pendingRestoreDraftCount == 1) "rascunho local pendente será preservado" else "rascunhos locais pendentes serão preservados"}.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                OutlinedTextField(
+                    value = restorePassword,
+                    onValueChange = {
+                        restorePassword = it
+                        restorePasswordError = null
+                    },
+                    label = { Text("Senha do backup") },
+                    singleLine = true,
+                    enabled = !isRestoreRunning,
+                    isError = restorePasswordError != null,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("restore_password_input")
+                )
+                if (restorePasswordError != null) {
+                    Text(
+                        text = restorePasswordError ?: "",
+                        color = MaterialTheme.colorScheme.error,
+                        fontSize = 12.sp
+                    )
+                }
+                if (isRestoreRunning) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !isRestoreRunning,
+                onClick = {
+                    if (restorePassword.isEmpty()) {
+                        restorePasswordError = "Digite a senha para descriptografar o backup."
+                        return@Button
+                    }
+                    scope.launch {
+                        isRestoreRunning = true
+                        val result = onRestore(restorePassword)
+                        isRestoreRunning = false
+                        when (result) {
+                            is SafeRestoreResult.Success -> onSuccess(result)
+                            is SafeRestoreResult.Failure -> {
+                                if (result.stage == RestoreStage.VALIDATION &&
+                                    result.cause is BackupValidationException.InvalidPasswordOrAuth
+                                ) {
+                                    restorePasswordError = result.userMessage
+                                } else {
+                                    onTerminalFailure(result.userMessage)
+                                }
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("confirm_decrypt_restore_button")
+            ) { Text("Descriptografar e Restaurar") }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !isRestoreRunning,
+                onClick = onDismiss
+            ) { Text("Cancelar") }
+        }
+    )
+}
+
+@Composable
 internal fun BackupLocalDialog(
     exportStateFlow: StateFlow<BackupExportUiState>,
-    backupPassword: String,
-    onBackupPasswordChange: (String) -> Unit,
     onSaveClick: (String) -> Unit,
     onShareClick: (String) -> Unit,
     onRestoreClick: () -> Unit,
@@ -2663,6 +2765,7 @@ internal fun BackupLocalDialog(
 ) {
     val exportUiState by exportStateFlow.collectAsState()
     val isExportBusy = exportUiState.isBusy
+    var backupPassword by remember { mutableStateOf("") }
 
     AlertDialog(
         onDismissRequest = {
@@ -2675,7 +2778,7 @@ internal fun BackupLocalDialog(
             BackupLocalDialogBody(
                 exportUiState = exportUiState,
                 backupPassword = backupPassword,
-                onBackupPasswordChange = onBackupPasswordChange,
+                onBackupPasswordChange = { backupPassword = it },
                 onSaveClick = onSaveClick,
                 onShareClick = onShareClick,
                 onRestoreClick = onRestoreClick

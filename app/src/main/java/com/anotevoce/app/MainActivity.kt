@@ -136,6 +136,7 @@ class MainActivity : ComponentActivity() {
                         Surface(modifier = Modifier.fillMaxSize()) {
                             MainScreen(
                                 app = app,
+                                currentTheme = theme,
                                 sharedNote = sharedNoteData,
                                 onClearSharedNote = { sharedNoteData = null },
                                 startupRecoveryNotice = startupRecoveryNotice,
