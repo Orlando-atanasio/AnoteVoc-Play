@@ -17,7 +17,7 @@ import com.anotevoce.app.data.local.entity.NoteEntity
         NoteEntity::class,
         DraftCheckpointEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {

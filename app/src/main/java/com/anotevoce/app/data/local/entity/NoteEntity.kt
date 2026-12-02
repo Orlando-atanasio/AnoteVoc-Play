@@ -19,9 +19,10 @@ import java.util.UUID
     ],
     indices = [
         Index("folder_id"),
-        Index("is_pinned"),
-        Index("updated_at"),
-        Index("deleted_at")
+        Index(
+            value = ["deleted_at", "is_pinned", "updated_at"],
+            orders = [Index.Order.ASC, Index.Order.DESC, Index.Order.DESC]
+        )
     ]
 )
 data class NoteEntity(

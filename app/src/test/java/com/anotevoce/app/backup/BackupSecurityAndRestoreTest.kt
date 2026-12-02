@@ -672,11 +672,11 @@ class BackupSecurityAndRestoreTest {
         assertEquals(uri, clip?.getItemAt(0)?.uri)
     }
 
-    // 19. Correspondência real entre Room v4 (draft_checkpoint) e contrato desacoplado de backup (DATA_SCHEMA_VERSION = 1)
+    // 19. Correspondência real entre Room v5 (draft_checkpoint + índices v5) e contrato desacoplado de backup (DATA_SCHEMA_VERSION = 1)
     @Test
-    fun scenario19_roomVersion4AndBackupSchemaDecoupling_verifiedAgainstOpenDb() = runBlocking {
+    fun scenario19_roomVersion5AndBackupSchemaDecoupling_verifiedAgainstOpenDb() = runBlocking {
         val openDb = db.openHelper.writableDatabase
-        assertEquals(4, openDb.version)
+        assertEquals(5, openDb.version)
         val draftTableCursor = openDb.query(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'draft_checkpoint'"
         )
@@ -687,7 +687,7 @@ class BackupSecurityAndRestoreTest {
         )
         legacyDraftTableCursor.use { assertFalse(it.moveToFirst()) }
 
-        // Backup usa versão própria de contrato de dados (= 1), independente do versionamento interno do Room (= 4)
+        // Backup usa versão própria de contrato de dados (= 1), independente do versionamento interno do Room (= 5)
         assertEquals(1, BackupManager.DATA_SCHEMA_VERSION)
         val header = BackupManager.inspectEnvelope(BackupManager.exportUnencryptedAvb(sampleSnapshot()))
         assertEquals(1, header.schemaVersion)

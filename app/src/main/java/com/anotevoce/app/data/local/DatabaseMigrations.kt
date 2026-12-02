@@ -78,9 +78,28 @@ object DatabaseMigrations {
         }
     }
 
+    /**
+     * Migração 4 -> 5:
+     * Substitui os índices redundantes/subutilizados da tabela `note`
+     * (`index_note_is_pinned`, `index_note_updated_at`, `index_note_deleted_at`)
+     * pelo índice composto `(deleted_at ASC, is_pinned DESC, updated_at DESC)`,
+     * preservando integralmente todas as notas, pastas, rascunhos e chaves estrangeiras.
+     */
+    val MIGRATION_4_5 = object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("DROP INDEX IF EXISTS `index_note_is_pinned`")
+            db.execSQL("DROP INDEX IF EXISTS `index_note_updated_at`")
+            db.execSQL("DROP INDEX IF EXISTS `index_note_deleted_at`")
+            db.execSQL(
+                "CREATE INDEX IF NOT EXISTS `index_note_deleted_at_is_pinned_updated_at` ON `note` (`deleted_at` ASC, `is_pinned` DESC, `updated_at` DESC)"
+            )
+        }
+    }
+
     val ALL_MIGRATIONS: Array<Migration> = arrayOf(
         MIGRATION_1_2,
         MIGRATION_2_3,
-        MIGRATION_3_4
+        MIGRATION_3_4,
+        MIGRATION_4_5
     )
 }
