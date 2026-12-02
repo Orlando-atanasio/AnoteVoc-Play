@@ -203,6 +203,8 @@ fun MainScreen(
     var sharedTitle by remember { mutableStateOf("") }
     var sharedContent by remember { mutableStateOf("") }
     var showShareFolderPickerDialog by remember { mutableStateOf(false) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var isCreatingFolderFromShare by remember { mutableStateOf(false) }
 
     var recoveryDraftIdForEditor by remember { mutableStateOf<String?>(null) }
     var recoveryAsCopyForEditor by remember { mutableStateOf(false) }
@@ -218,6 +220,10 @@ fun MainScreen(
     // Ao receber nota compartilhada de outro app, abre diálogo de escolha de pasta antes de salvar
     LaunchedEffect(sharedNote) {
         if (sharedNote != null) {
+            if (isCreatingFolderFromShare) {
+                isCreatingFolderFromShare = false
+                showNewFolderDialog = false
+            }
             sharedTitle = sharedNote.first
             sharedContent = sharedNote.second
             showShareFolderPickerDialog = true
@@ -399,8 +405,6 @@ fun MainScreen(
     BackHandler(enabled = isSelectionMode) {
         selectedNoteIds.clear()
     }
-
-    var showNewFolderDialog by remember { mutableStateOf(false) }
 
     var showRenameFolderDialog by remember { mutableStateOf(false) }
     var folderToRename by remember { mutableStateOf<Folder?>(null) }
@@ -856,7 +860,10 @@ fun MainScreen(
                     activeView = "pro"
                     scope.launch { drawerState.close() }
                 },
-                onNewFolder = { showNewFolderDialog = true },
+                onNewFolder = {
+                    isCreatingFolderFromShare = false
+                    showNewFolderDialog = true
+                },
                 onCreateNewNote = {
                     targetFolderForNewNote = activeFolderId
                     isCreatingNewNote = true
@@ -1406,6 +1413,7 @@ fun MainScreen(
                     TextButton(
                         onClick = {
                             showShareFolderPickerDialog = false
+                            isCreatingFolderFromShare = true
                             showNewFolderDialog = true
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -1425,8 +1433,11 @@ fun MainScreen(
         NewFolderDialog(
             onCreateFolder = { name -> app.notesRepository.createFolder(name) },
             onFolderCreated = { newId ->
+                val shouldConsumeShare = isCreatingFolderFromShare &&
+                    (sharedTitle.isNotBlank() || sharedContent.isNotBlank())
+                isCreatingFolderFromShare = false
                 showNewFolderDialog = false
-                if (sharedTitle.isNotBlank() || sharedContent.isNotBlank()) {
+                if (shouldConsumeShare) {
                     recoveryDraftIdForEditor = null
                     recoveryAsCopyForEditor = false
                     targetFolderForNewNote = newId
@@ -1436,7 +1447,14 @@ fun MainScreen(
             onError = { message ->
                 Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
             },
-            onDismiss = { showNewFolderDialog = false }
+            onDismiss = {
+                showNewFolderDialog = false
+                if (isCreatingFolderFromShare) {
+                    isCreatingFolderFromShare = false
+                    sharedTitle = ""
+                    sharedContent = ""
+                }
+            }
         )
     }
 
@@ -2587,34 +2605,54 @@ private fun NewFolderDialog(
 ) {
     val scope = rememberCoroutineScope()
     var newFolderName by remember { mutableStateOf("") }
+    var isSubmitting by remember { mutableStateOf(false) }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (!isSubmitting) {
+                onDismiss()
+            }
+        },
         title = { Text("Uma pasta nova") },
         text = {
             OutlinedTextField(
                 value = newFolderName,
                 onValueChange = { newFolderName = it },
                 placeholder = { Text("Nome da pasta") },
-                singleLine = true
+                singleLine = true,
+                enabled = !isSubmitting
             )
         },
         confirmButton = {
             Button(
+                enabled = !isSubmitting,
                 onClick = {
+                    if (isSubmitting) return@Button
+                    isSubmitting = true
                     scope.launch {
-                        val res = onCreateFolder(newFolderName)
-                        if (res.isSuccess) {
-                            newFolderName = ""
-                            onFolderCreated(res.getOrNull())
-                        } else {
-                            onError(res.exceptionOrNull()?.message ?: "Erro ao criar pasta")
+                        try {
+                            val res = onCreateFolder(newFolderName)
+                            if (res.isSuccess) {
+                                newFolderName = ""
+                                onFolderCreated(res.getOrNull())
+                            } else {
+                                onError(res.exceptionOrNull()?.message ?: "Erro ao criar pasta")
+                            }
+                        } finally {
+                            isSubmitting = false
                         }
                     }
                 }
             ) { Text("Criar pasta") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancelar") }
+            TextButton(
+                enabled = !isSubmitting,
+                onClick = {
+                    if (!isSubmitting) {
+                        onDismiss()
+                    }
+                }
+            ) { Text("Cancelar") }
         }
     )
 }
