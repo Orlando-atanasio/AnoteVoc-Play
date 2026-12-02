@@ -53,6 +53,10 @@ import androidx.compose.ui.unit.sp
 import com.anotevoce.app.AnoteVoceApp
 import com.anotevoce.app.R
 import com.anotevoce.app.backup.BackupEnvelopeInspection
+import com.anotevoce.app.backup.BackupExportPrepareResult
+import com.anotevoce.app.backup.BackupExportSaveResult
+import com.anotevoce.app.backup.BackupExportShareResult
+import com.anotevoce.app.backup.BackupExportUiState
 import com.anotevoce.app.backup.BackupFileStorageHelper
 import com.anotevoce.app.backup.BackupManager
 import com.anotevoce.app.backup.BackupValidationException
@@ -62,9 +66,11 @@ import com.anotevoce.app.domain.model.*
 import com.anotevoce.app.domain.search.AppSearch
 import com.anotevoce.app.domain.search.NoteSearchIndex
 import com.anotevoce.app.presentation.theme.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -89,6 +95,88 @@ internal fun <T> collectStateWhileActive(
         }
     }
     return state
+}
+
+internal fun PaperTone.gridWallpaperDrawableResOrNull(): Int? = when (this) {
+    PaperTone.BOTANICO_FLORAL -> R.drawable.papel_floral
+    PaperTone.LUA_NUVENS -> R.drawable.papel_lua
+    PaperTone.SALVIA_BOTANICA -> R.drawable.papel_salvia
+    PaperTone.AREIA_TERRACOTA -> R.drawable.papel_terracota
+    else -> null
+}
+
+@Composable
+internal fun rememberOnDemandGridPaperPainterLookup(
+    isGridMode: Boolean,
+    notes: List<Note>,
+    painterLoader: @Composable (Int) -> Painter = { resId -> painterResource(id = resId) }
+): (PaperTone) -> Painter? {
+    val activeImageTonesInNotes = remember(isGridMode, notes) {
+        if (!isGridMode || notes.isEmpty()) {
+            emptySet()
+        } else {
+            buildSet {
+                for (note in notes) {
+                    if (note.paperTone.gridWallpaperDrawableResOrNull() != null) {
+                        add(note.paperTone)
+                        if (size == 4) break
+                    }
+                }
+            }
+        }
+    }
+
+    val previouslyLoadedTones = remember { HashSet<PaperTone>(4) }
+    SideEffect {
+        if (activeImageTonesInNotes.isNotEmpty()) {
+            previouslyLoadedTones.addAll(activeImageTonesInNotes)
+        }
+    }
+
+    val floralPainter = if (
+        PaperTone.BOTANICO_FLORAL in activeImageTonesInNotes ||
+        PaperTone.BOTANICO_FLORAL in previouslyLoadedTones
+    ) {
+        painterLoader(R.drawable.papel_floral)
+    } else null
+
+    val luaPainter = if (
+        PaperTone.LUA_NUVENS in activeImageTonesInNotes ||
+        PaperTone.LUA_NUVENS in previouslyLoadedTones
+    ) {
+        painterLoader(R.drawable.papel_lua)
+    } else null
+
+    val salviaPainter = if (
+        PaperTone.SALVIA_BOTANICA in activeImageTonesInNotes ||
+        PaperTone.SALVIA_BOTANICA in previouslyLoadedTones
+    ) {
+        painterLoader(R.drawable.papel_salvia)
+    } else null
+
+    val terracotaPainter = if (
+        PaperTone.AREIA_TERRACOTA in activeImageTonesInNotes ||
+        PaperTone.AREIA_TERRACOTA in previouslyLoadedTones
+    ) {
+        painterLoader(R.drawable.papel_terracota)
+    } else null
+
+    return remember(
+        floralPainter,
+        luaPainter,
+        salviaPainter,
+        terracotaPainter
+    ) {
+        { tone ->
+            when (tone) {
+                PaperTone.BOTANICO_FLORAL -> floralPainter
+                PaperTone.LUA_NUVENS -> luaPainter
+                PaperTone.SALVIA_BOTANICA -> salviaPainter
+                PaperTone.AREIA_TERRACOTA -> terracotaPainter
+                else -> null
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -121,29 +209,6 @@ fun MainScreen(
     // Busca de pastas na gaveta lateral
     var isDrawerSearchVisible by remember { mutableStateOf(false) }
     var drawerFolderQuery by remember { mutableStateOf("") }
-
-    // Painters de papel de parede pré-carregados para renderização ultra-rápida na grade
-    val floralPainter = painterResource(id = R.drawable.papel_floral)
-    val luaPainter = painterResource(id = R.drawable.papel_lua)
-    val salviaPainter = painterResource(id = R.drawable.papel_salvia)
-    val terracotaPainter = painterResource(id = R.drawable.papel_terracota)
-
-    val getPaperPainter: (PaperTone) -> Painter? = remember(
-        floralPainter,
-        luaPainter,
-        salviaPainter,
-        terracotaPainter
-    ) {
-        { tone ->
-            when (tone) {
-                PaperTone.BOTANICO_FLORAL -> floralPainter
-                PaperTone.LUA_NUVENS -> luaPainter
-                PaperTone.SALVIA_BOTANICA -> salviaPainter
-                PaperTone.AREIA_TERRACOTA -> terracotaPainter
-                else -> null
-            }
-        }
-    }
 
     LaunchedEffect(startupRecoveryNotice) {
         if (!startupRecoveryNotice.isNullOrBlank()) {
@@ -185,9 +250,10 @@ fun MainScreen(
         active = shouldCollectFolders,
         initial = emptyList()
     )
+    val isTrashViewActive = !isEditorVisible && activeView == "trash"
     val deletedFolders by collectStateWhileActive(
         flow = deletedFoldersFlow,
-        active = !isEditorVisible,
+        active = isTrashViewActive,
         initial = emptyList()
     )
     val allActiveNotes by collectStateWhileActive(
@@ -197,7 +263,7 @@ fun MainScreen(
     )
     val deletedNotes by collectStateWhileActive(
         flow = deletedNotesFlow,
-        active = !isEditorVisible,
+        active = isTrashViewActive,
         initial = emptyList()
     )
     val recoverableDrafts by collectStateWhileActive(
@@ -323,6 +389,12 @@ fun MainScreen(
         }
     }
 
+    // Painters de papel de parede carregados sob demanda apenas quando a Grade realmente precisa deles
+    val getPaperPainter = rememberOnDemandGridPaperPainterLookup(
+        isGridMode = !isEditorVisible && viewMode == "grid",
+        notes = filteredNotes
+    )
+
     // Seleção múltipla de notas (para exclusão rápida, etc.)
     val selectedNoteIds = remember { mutableStateListOf<String>() }
     val isSelectionMode = selectedNoteIds.isNotEmpty()
@@ -368,24 +440,9 @@ fun MainScreen(
     var pendingRestoreContent by remember { mutableStateOf("") }
     var pendingRestoreHeader by remember { mutableStateOf<BackupEnvelopeInspection?>(null) }
     var pendingRestoreDraftCount by remember { mutableStateOf(0) }
-    var pendingBackupPayload by remember { mutableStateOf<String?>(null) }
     var isRestoreRunning by remember { mutableStateOf(false) }
     var restoreFeedbackTitle by remember { mutableStateOf<String?>(null) }
     var restoreFeedbackMessage by remember { mutableStateOf<String?>(null) }
-
-    suspend fun buildValidatedBackupPayload(password: String): String {
-        val snapshot = withContext(Dispatchers.IO) {
-            val prefs = app.userPreferencesRepository.readPreferencesSnapshot()
-            app.notesRepository.captureCurrentDatabaseSnapshot(prefs)
-        }
-        return withContext(Dispatchers.Default) {
-            if (password.isNotBlank()) {
-                BackupManager.exportEncryptedAvb(snapshot, password)
-            } else {
-                BackupManager.exportUnencryptedAvb(snapshot)
-            }
-        }
-    }
 
     fun formatRestoreSuccessMessage(result: SafeRestoreResult.Success): String {
         val base = "Backup restaurado com segurança: ${result.notesCount} ${if (result.notesCount == 1) "anotação" else "anotações"} e ${result.foldersCount} ${if (result.foldersCount == 1) "pasta" else "pastas"}."
@@ -399,27 +456,24 @@ fun MainScreen(
     val createBackupFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
-        val payload = pendingBackupPayload
-        pendingBackupPayload = null
-        if (uri != null && payload != null) {
-            scope.launch {
-                val writeResult = withContext(Dispatchers.IO) {
-                    BackupFileStorageHelper.writeAvbFileAndEnsureExtension(
-                        contentResolver = context.contentResolver,
-                        uri = uri,
-                        payload = payload
-                    )
-                }
-                writeResult.onSuccess { savedName ->
+        if (uri == null) {
+            app.backupExportCoordinator.cancelPendingSave()
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            when (val result = app.backupExportCoordinator.completeSaveToUri(uri)) {
+                is BackupExportSaveResult.Success -> {
                     Toast.makeText(
                         context,
-                        "Backup salvo com sucesso ($savedName).",
+                        "Backup salvo com sucesso (${result.savedName}).",
                         Toast.LENGTH_LONG
                     ).show()
-                }.onFailure { err ->
-                    restoreFeedbackTitle = "Falha ao Salvar Backup"
-                    restoreFeedbackMessage = err.message ?: "Não foi possível gravar o arquivo de backup .avb no aparelho."
                 }
+                is BackupExportSaveResult.Failure -> {
+                    restoreFeedbackTitle = "Falha ao Salvar Backup"
+                    restoreFeedbackMessage = result.userMessage
+                }
+                BackupExportSaveResult.CancelledOrUnavailable -> Unit
             }
         }
     }
@@ -464,111 +518,65 @@ fun MainScreen(
 
     // Diálogos Globais (renderizados no topo para nunca ficarem ocultos sob outras telas)
     if (showBackupDialog) {
-        AlertDialog(
-            onDismissRequest = { showBackupDialog = false },
-            title = { Text("Backup Local do Dispositivo") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Backup 100% offline em formato .avb exclusivo do AnoteVocê. Sem senha, o checksum SHA-256 detecta apenas corrupção acidental; defina uma senha para criptografia autenticada (AES-256-GCM).",
-                        fontSize = 12.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    OutlinedTextField(
-                        value = backupPassword,
-                        onValueChange = { backupPassword = it },
-                        label = { Text("Senha para criptografar (opcional)") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("backup_password_input")
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Button(
-                        onClick = {
-                            scope.launch {
-                                try {
-                                    val finalPayload = buildValidatedBackupPayload(backupPassword)
-                                    pendingBackupPayload = finalPayload
-                                    showBackupDialog = false
-                                    backupPassword = ""
-                                    createBackupFileLauncher.launch("AnoteVoce_backup_${System.currentTimeMillis()}.avb")
-                                } catch (e: Exception) {
-                                    restoreFeedbackTitle = "Erro ao Gerar Backup"
-                                    restoreFeedbackMessage = e.message ?: "Não foi possível preparar o arquivo .avb."
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("save_backup_button")
-                    ) {
-                        Icon(Icons.Default.Save, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Salvar no Aparelho (.avb)")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                try {
-                                    val fileName = "AnoteVoce_backup_${System.currentTimeMillis()}.avb"
-                                    val finalPayload = buildValidatedBackupPayload(backupPassword)
-                                    val shareUri = withContext(Dispatchers.IO) {
-                                        BackupFileStorageHelper.createShareableBackupUri(
-                                            context = context,
-                                            fileName = fileName,
-                                            payload = finalPayload
-                                        )
-                                    }
-                                    val shareIntent = BackupFileStorageHelper.createBackupShareIntent(
-                                        context = context,
-                                        shareUri = shareUri,
-                                        fileName = fileName
-                                    )
-                                    context.startActivity(
-                                        Intent.createChooser(shareIntent, "Compartilhar Backup AnoteVocê (.avb)")
-                                    )
-                                    showBackupDialog = false
-                                    backupPassword = ""
-                                } catch (e: Exception) {
-                                    restoreFeedbackTitle = "Erro ao Compartilhar Backup"
-                                    restoreFeedbackMessage = e.message ?: "Não foi possível preparar o arquivo .avb para compartilhamento."
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("share_backup_button")
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Compartilhar Backup (.avb)")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
+        BackupLocalDialog(
+            exportStateFlow = app.backupExportCoordinator.state,
+            backupPassword = backupPassword,
+            onBackupPasswordChange = { backupPassword = it },
+            onSaveClick = { password ->
+                scope.launch {
+                    when (val result = app.backupExportCoordinator.prepareSaveExport(password)) {
+                        is BackupExportPrepareResult.ReadyToPickDestination -> {
                             showBackupDialog = false
-                            restoreFileLauncher.launch(arrayOf("*/*"))
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("restore_backup_button")
-                    ) {
-                        Icon(Icons.Default.CloudUpload, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Restaurar Arquivo de Backup (.avb)")
+                            backupPassword = ""
+                            try {
+                                createBackupFileLauncher.launch(result.fileName)
+                            } catch (e: CancellationException) {
+                                app.backupExportCoordinator.cancelPendingSave(result.token)
+                                throw e
+                            } catch (e: Exception) {
+                                app.backupExportCoordinator.cancelPendingSave(result.token)
+                                restoreFeedbackTitle = "Erro ao Gerar Backup"
+                                restoreFeedbackMessage = e.message ?: "Não foi possível abrir o seletor de arquivos do aparelho."
+                            }
+                        }
+                        BackupExportPrepareResult.AlreadyInProgress -> Unit
+                        is BackupExportPrepareResult.Failure -> {
+                            restoreFeedbackTitle = "Erro ao Gerar Backup"
+                            restoreFeedbackMessage = result.userMessage
+                        }
                     }
                 }
             },
-            confirmButton = {
-                TextButton(onClick = { showBackupDialog = false }) { Text("Fechar") }
-            }
+            onShareClick = { password ->
+                scope.launch {
+                    val result = app.backupExportCoordinator.exportAndShare(password) { shareUri, fileName ->
+                        val shareIntent = BackupFileStorageHelper.createBackupShareIntent(
+                            context = context,
+                            shareUri = shareUri,
+                            fileName = fileName
+                        )
+                        context.startActivity(
+                            Intent.createChooser(shareIntent, "Compartilhar Backup AnoteVocê (.avb)")
+                        )
+                    }
+                    when (result) {
+                        BackupExportShareResult.Launched -> {
+                            showBackupDialog = false
+                            backupPassword = ""
+                        }
+                        BackupExportShareResult.AlreadyInProgress -> Unit
+                        is BackupExportShareResult.Failure -> {
+                            restoreFeedbackTitle = "Erro ao Compartilhar Backup"
+                            restoreFeedbackMessage = result.userMessage
+                        }
+                    }
+                }
+            },
+            onRestoreClick = {
+                showBackupDialog = false
+                restoreFileLauncher.launch(arrayOf("*/*"))
+            },
+            onDismiss = { showBackupDialog = false }
         )
     }
 
@@ -2641,4 +2649,156 @@ fun ProScreen(onBack: () -> Unit) {
             Text("• Backup e restauração local a qualquer momento", fontWeight = FontWeight.Bold, fontSize = 13.sp)
         }
     }
+}
+
+@Composable
+internal fun BackupLocalDialog(
+    exportStateFlow: StateFlow<BackupExportUiState>,
+    backupPassword: String,
+    onBackupPasswordChange: (String) -> Unit,
+    onSaveClick: (String) -> Unit,
+    onShareClick: (String) -> Unit,
+    onRestoreClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val exportUiState by exportStateFlow.collectAsState()
+    val isExportBusy = exportUiState.isBusy
+
+    AlertDialog(
+        onDismissRequest = {
+            if (!isExportBusy) {
+                onDismiss()
+            }
+        },
+        title = { Text("Backup Local do Dispositivo") },
+        text = {
+            BackupLocalDialogBody(
+                exportUiState = exportUiState,
+                backupPassword = backupPassword,
+                onBackupPasswordChange = onBackupPasswordChange,
+                onSaveClick = onSaveClick,
+                onShareClick = onShareClick,
+                onRestoreClick = onRestoreClick
+            )
+        },
+        confirmButton = {
+            BackupLocalDialogCloseButton(
+                isExportBusy = isExportBusy,
+                onDismiss = onDismiss
+            )
+        }
+    )
+}
+
+@Composable
+internal fun BackupLocalDialogBody(
+    exportUiState: BackupExportUiState,
+    backupPassword: String,
+    onBackupPasswordChange: (String) -> Unit,
+    onSaveClick: (String) -> Unit,
+    onShareClick: (String) -> Unit,
+    onRestoreClick: () -> Unit,
+    progressIndicator: @Composable () -> Unit = {
+        LinearProgressIndicator(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("backup_export_progress")
+        )
+    }
+) {
+    val isExportBusy = exportUiState.isBusy
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            "Backup 100% offline em formato .avb exclusivo do AnoteVocê. Sem senha, o checksum SHA-256 detecta apenas corrupção acidental; defina uma senha para criptografia autenticada (AES-256-GCM).",
+            fontSize = 12.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        OutlinedTextField(
+            value = backupPassword,
+            onValueChange = {
+                if (!isExportBusy) {
+                    onBackupPasswordChange(it)
+                }
+            },
+            label = { Text("Senha para criptografar (opcional)") },
+            singleLine = true,
+            enabled = !isExportBusy,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("backup_password_input")
+        )
+
+        if (isExportBusy) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                progressIndicator()
+                Text(
+                    text = exportUiState.statusMessage ?: "Processando backup (.avb)...",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.testTag("backup_export_status_text")
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        Button(
+            enabled = !isExportBusy,
+            onClick = { onSaveClick(backupPassword) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("save_backup_button")
+        ) {
+            Icon(Icons.Default.Save, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Salvar no Aparelho (.avb)")
+        }
+
+        OutlinedButton(
+            enabled = !isExportBusy,
+            onClick = { onShareClick(backupPassword) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("share_backup_button")
+        ) {
+            Icon(Icons.Default.Share, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Compartilhar Backup (.avb)")
+        }
+
+        OutlinedButton(
+            enabled = !isExportBusy,
+            onClick = onRestoreClick,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("restore_backup_button")
+        ) {
+            Icon(Icons.Default.CloudUpload, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Restaurar Arquivo de Backup (.avb)")
+        }
+    }
+}
+
+@Composable
+internal fun BackupLocalDialogCloseButton(
+    isExportBusy: Boolean,
+    onDismiss: () -> Unit
+) {
+    TextButton(
+        enabled = !isExportBusy,
+        onClick = {
+            if (!isExportBusy) {
+                onDismiss()
+            }
+        },
+        modifier = Modifier.testTag("close_backup_dialog_button")
+    ) { Text("Fechar") }
 }

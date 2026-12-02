@@ -2,6 +2,8 @@ package com.anotevoce.app.domain.repository
 
 import androidx.room.withTransaction
 import com.anotevoce.app.data.local.AppDatabase
+import com.anotevoce.app.data.local.dao.FolderRecoveryMetadata
+import com.anotevoce.app.data.local.dao.NoteRecoveryMetadata
 import com.anotevoce.app.data.local.entity.DraftCheckpointEntity
 import com.anotevoce.app.data.local.entity.FolderEntity
 import com.anotevoce.app.data.local.entity.NoteEntity
@@ -11,8 +13,11 @@ import com.anotevoce.app.data.preferences.UserPreferencesRepository
 import com.anotevoce.app.domain.model.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -32,6 +37,7 @@ class NotesRepository(
     companion object {
         private val DIACRITICS_REGEX = "\\p{InCombiningDiacriticalMarks}+".toRegex()
         private const val MAX_DISCARDED_CACHE = 256
+        private const val SQLITE_IN_BATCH_LIMIT = 900
 
         fun normalizeText(input: String): String {
             return Normalizer.normalize(input, Normalizer.Form.NFD)
@@ -187,12 +193,10 @@ class NotesRepository(
     suspend fun persistEditorNote(note: Note): Result<Note> {
         return try {
             val savedNote = db.withTransaction {
-                val existingNote = noteDao.getNoteById(note.id)
-                if (existingNote != null && existingNote.deletedAt != null) {
+                if (noteDao.isNoteInTrash(note.id)) {
                     throw IllegalStateException("A nota já foi movida para a lixeira")
                 }
-                val folder = note.folderId?.let { folderDao.getFolderById(it) }
-                val safeFolderId = if (folder != null && folder.deletedAt == null) folder.id else null
+                val safeFolderId = note.folderId?.takeIf { folderDao.isFolderActive(it) }
                 val sanitized = if (safeFolderId != note.folderId) note.copy(folderId = null) else note
                 noteDao.insert(sanitized.toEntity())
                 sanitized
@@ -219,12 +223,10 @@ class NotesRepository(
     ): Result<Note> {
         return try {
             val savedNote = db.withTransaction {
-                val existingNote = noteDao.getNoteById(note.id)
-                if (existingNote != null && existingNote.deletedAt != null) {
+                if (noteDao.isNoteInTrash(note.id)) {
                     throw IllegalStateException("A nota já foi movida para a lixeira")
                 }
-                val folder = note.folderId?.let { folderDao.getFolderById(it) }
-                val safeFolderId = if (folder != null && folder.deletedAt == null) folder.id else null
+                val safeFolderId = note.folderId?.takeIf { folderDao.isFolderActive(it) }
                 val sanitized = if (safeFolderId != note.folderId) note.copy(folderId = null) else note
                 noteDao.insert(sanitized.toEntity())
                 if (draftId.isNotBlank() && sessionId.isNotBlank()) {
@@ -309,65 +311,108 @@ class NotesRepository(
         draftId: String,
         preRestoreRecords: List<PreRestoreDraftRecord>
     ): RecoverableDraftItem? {
-        val preRestoreByDraftId = preRestoreRecords.associateBy { it.draftId }
+        val preRestoreRecord = preRestoreRecords.firstOrNull { it.draftId == draftId }
         return db.withTransaction {
-            val allCheckpoints = draftCheckpointDao.getAllCheckpointsList().map { it.toDomain() }
-            val checkpoint = allCheckpoints.firstOrNull { it.draftId == draftId } ?: return@withTransaction null
-            val siblingCounts = allCheckpoints
-                .filterNot { it.isNewNote && it.isEffectivelyEmpty }
-                .mapNotNull { it.targetNoteId }
-                .groupingBy { it }
-                .eachCount()
-            val note = checkpoint.targetNoteId?.let { noteDao.getNoteById(it)?.toDomain() }
-            val activeFoldersById = folderDao.getAllFoldersList()
-                .filter { it.deletedAt == null }
-                .associate { it.id to it.toDomain() }
+            val checkpoint = draftCheckpointDao.getByDraftId(draftId)?.toDomain() ?: return@withTransaction null
+            val targetId = checkpoint.targetNoteId
+            val siblingCount = if (targetId == null) {
+                1
+            } else {
+                val nonNewCount = draftCheckpointDao.countNonNewCheckpointsByTarget(targetId)
+                val newNonEmptyCount = draftCheckpointDao.getCandidateNonEmptyNewNoteCheckpointsByTarget(targetId)
+                    .count { it.title.isNotBlank() || it.content.isNotBlank() }
+                (nonNewCount + newNonEmptyCount).takeIf { it > 0 } ?: 1
+            }
+            val targetNoteMeta = targetId?.let { noteDao.getRecoveryMetadataById(it) }
+            val activeFolderMeta = checkpoint.folderId?.let { folderDao.getActiveRecoveryMetadataById(it) }
             buildRecoverableDraftItem(
                 checkpoint = checkpoint,
-                activeNote = note?.takeIf { it.deletedAt == null },
-                deletedNote = note?.takeIf { it.deletedAt != null },
-                activeFoldersById = activeFoldersById,
-                preRestoreRecord = preRestoreByDraftId[checkpoint.draftId],
-                siblingDraftsCountForTarget = checkpoint.targetNoteId?.let { siblingCounts[it] } ?: 1
+                targetNoteMeta = targetNoteMeta,
+                activeFolderMeta = activeFolderMeta,
+                preRestoreRecord = preRestoreRecord,
+                siblingDraftsCountForTarget = siblingCount
             )
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun observeRecoverableDrafts(): Flow<List<RecoverableDraftItem>> {
         val preRestoreFlow = preferencesRepository?.preRestoreDraftRecords ?: flowOf(emptyList())
-        return combine(
-            draftCheckpointDao.observeAllCheckpoints(),
-            folderDao.getActiveFolders(),
-            noteDao.getAllActiveNotes(),
-            noteDao.getDeletedNotes(),
-            preRestoreFlow
-        ) { checkpoints, activeFolderEntities, activeNoteEntities, deletedNoteEntities, preRestoreRecords ->
-            val activeFoldersById = activeFolderEntities.associate { it.id to it.toDomain() }
-            val activeNotesById = activeNoteEntities.associate { it.id to it.toDomain() }
-            val deletedNotesById = deletedNoteEntities.associate { it.id to it.toDomain() }
-            val preRestoreByDraftId = preRestoreRecords.associateBy { it.draftId }
+        return draftCheckpointDao.observeAllCheckpoints()
+            .flatMapLatest { checkpoints ->
+                val activeCheckpoints = checkpoints
+                    .asSequence()
+                    .map { it.toDomain() }
+                    .filterNot { it.isNewNote && it.isEffectivelyEmpty }
+                    .toList()
 
-            val activeCheckpoints = checkpoints
-                .map { it.toDomain() }
-                .filterNot { it.isNewNote && it.isEffectivelyEmpty }
+                if (activeCheckpoints.isEmpty()) {
+                    return@flatMapLatest flowOf(emptyList())
+                }
 
-            val siblingCounts = activeCheckpoints
-                .mapNotNull { it.targetNoteId }
-                .groupingBy { it }
-                .eachCount()
+                val targetNoteIds = activeCheckpoints
+                    .mapNotNullTo(LinkedHashSet()) { it.targetNoteId }
+                    .toList()
+                val requestedFolderIds = activeCheckpoints
+                    .mapNotNullTo(LinkedHashSet()) { it.folderId }
+                    .toList()
+                val activeDraftIds = activeCheckpoints.mapTo(HashSet(activeCheckpoints.size)) { it.draftId }
+                val siblingCounts = activeCheckpoints
+                    .mapNotNull { it.targetNoteId }
+                    .groupingBy { it }
+                    .eachCount()
 
-            activeCheckpoints.map { checkpoint ->
-                val targetId = checkpoint.targetNoteId
-                buildRecoverableDraftItem(
-                    checkpoint = checkpoint,
-                    activeNote = targetId?.let { activeNotesById[it] },
-                    deletedNote = targetId?.let { deletedNotesById[it] },
-                    activeFoldersById = activeFoldersById,
-                    preRestoreRecord = preRestoreByDraftId[checkpoint.draftId],
-                    siblingDraftsCountForTarget = targetId?.let { siblingCounts[it] } ?: 1
-                )
+                val noteMetadataFlow: Flow<Map<String, NoteRecoveryMetadata>> = when {
+                    targetNoteIds.isEmpty() -> flowOf(emptyMap())
+                    targetNoteIds.size <= SQLITE_IN_BATCH_LIMIT ->
+                        noteDao.observeRecoveryMetadataByIds(targetNoteIds)
+                            .map { list -> list.associateBy { it.id } }
+                    else -> {
+                        val needed = targetNoteIds.toHashSet()
+                        noteDao.observeAllRecoveryMetadata()
+                            .map { list -> list.asSequence().filter { it.id in needed }.associateBy { it.id } }
+                    }
+                }.distinctUntilChanged()
+
+                val folderMetadataFlow: Flow<Map<String, FolderRecoveryMetadata>> = when {
+                    requestedFolderIds.isEmpty() -> flowOf(emptyMap())
+                    requestedFolderIds.size <= SQLITE_IN_BATCH_LIMIT ->
+                        folderDao.observeActiveRecoveryMetadataByIds(requestedFolderIds)
+                            .map { list -> list.associateBy { it.id } }
+                    else -> {
+                        val needed = requestedFolderIds.toHashSet()
+                        folderDao.observeAllActiveRecoveryMetadata()
+                            .map { list -> list.asSequence().filter { it.id in needed }.associateBy { it.id } }
+                    }
+                }.distinctUntilChanged()
+
+                val relevantPreRestoreFlow: Flow<Map<String, PreRestoreDraftRecord>> = preRestoreFlow
+                    .map { records ->
+                        records.asSequence()
+                            .filter { it.draftId in activeDraftIds }
+                            .associateBy { it.draftId }
+                    }
+                    .distinctUntilChanged()
+
+                combine(
+                    noteMetadataFlow,
+                    folderMetadataFlow,
+                    relevantPreRestoreFlow
+                ) { notesById, foldersById, preRestoreByDraftId ->
+                    activeCheckpoints.map { checkpoint ->
+                        val targetId = checkpoint.targetNoteId
+                        buildRecoverableDraftItem(
+                            checkpoint = checkpoint,
+                            targetNoteMeta = targetId?.let { notesById[it] },
+                            activeFolderMeta = checkpoint.folderId?.let { foldersById[it] },
+                            preRestoreRecord = preRestoreByDraftId[checkpoint.draftId],
+                            siblingDraftsCountForTarget = targetId?.let { siblingCounts[it] } ?: 1
+                        )
+                    }
+                }
             }
-        }.flowOn(Dispatchers.Default)
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
     }
 
     suspend fun claimDraftSession(
@@ -488,9 +533,12 @@ class NotesRepository(
     suspend fun getAllNotesList(): List<Note> = noteDao.getAllNotesList().map { it.toDomain() }
 
     suspend fun getPendingDraftCheckpointCount(): Int {
-        return draftCheckpointDao.getAllCheckpointsList()
-            .map { it.toDomain() }
-            .count { !(it.isNewNote && it.isEffectivelyEmpty) }
+        return db.withTransaction {
+            val nonNewCount = draftCheckpointDao.countNonNewCheckpoints()
+            val nonEmptyNewCount = draftCheckpointDao.getCandidateNonEmptyNewNoteCheckpoints()
+                .count { it.title.isNotBlank() || it.content.isNotBlank() }
+            nonNewCount + nonEmptyNewCount
+        }
     }
 
     suspend fun captureCurrentDatabaseSnapshot(
@@ -646,39 +694,40 @@ class NotesRepository(
 
     private fun buildRecoverableDraftItem(
         checkpoint: DraftCheckpoint,
-        activeNote: Note?,
-        deletedNote: Note?,
-        activeFoldersById: Map<String, Folder>,
+        targetNoteMeta: NoteRecoveryMetadata?,
+        activeFolderMeta: FolderRecoveryMetadata?,
         preRestoreRecord: PreRestoreDraftRecord? = null,
         siblingDraftsCountForTarget: Int = 1
     ): RecoverableDraftItem {
+        val activeMeta = targetNoteMeta?.takeIf { it.deletedAt == null }
+        val deletedMeta = targetNoteMeta?.takeIf { it.deletedAt != null }
         val isPreRestore = preRestoreRecord != null
         val conflict = when {
             checkpoint.isNewNote -> {
                 when {
-                    deletedNote != null -> DraftRecoveryConflict.ORIGINAL_TRASHED
-                    activeNote != null -> DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY
+                    deletedMeta != null -> DraftRecoveryConflict.ORIGINAL_TRASHED
+                    activeMeta != null -> DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY
                     else -> DraftRecoveryConflict.NONE
                 }
             }
-            deletedNote != null -> DraftRecoveryConflict.ORIGINAL_TRASHED
-            activeNote == null -> DraftRecoveryConflict.ORIGINAL_DELETED
+            deletedMeta != null -> DraftRecoveryConflict.ORIGINAL_TRASHED
+            activeMeta == null -> DraftRecoveryConflict.ORIGINAL_DELETED
             // ID reutilizado por outra anotação distinta (data de criação diferente)
-            activeNote.createdAt != checkpoint.noteCreatedAt ->
+            activeMeta.createdAt != checkpoint.noteCreatedAt ->
                 DraftRecoveryConflict.TARGET_NOTE_IDENTITY_MISMATCH
             // Rascunho anterior à restauração cuja revisão base não corresponde exatamente à nota restaurada
-            isPreRestore && (checkpoint.baseNoteUpdatedAt == null || activeNote.updatedAt != checkpoint.baseNoteUpdatedAt) ->
+            isPreRestore && (checkpoint.baseNoteUpdatedAt == null || activeMeta.updatedAt != checkpoint.baseNoteUpdatedAt) ->
                 DraftRecoveryConflict.TARGET_NOTE_IDENTITY_MISMATCH
             // Rascunho anterior à restauração mesmo com mesma revisão base: exige decisão explícita
             isPreRestore -> DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY
             // Alteração externa em qualquer direção (versão mais recente ou revertida)
-            checkpoint.baseNoteUpdatedAt != null && activeNote.updatedAt != checkpoint.baseNoteUpdatedAt ->
+            checkpoint.baseNoteUpdatedAt != null && activeMeta.updatedAt != checkpoint.baseNoteUpdatedAt ->
                 DraftRecoveryConflict.ORIGINAL_MODIFIED_EXTERNALLY
             else -> DraftRecoveryConflict.NONE
         }
 
         val requestedFolderId = checkpoint.folderId
-        val activeFolder = requestedFolderId?.let { activeFoldersById[it] }
+        val activeFolder = if (requestedFolderId != null) activeFolderMeta else null
         val expectedFolderFingerprint = preRestoreRecord?.folderFingerprint
         val folderConflict = when {
             requestedFolderId == null -> DraftFolderConflict.NONE
@@ -698,7 +747,7 @@ class NotesRepository(
             resolvedFolderId = safeFolder?.id,
             folderMissingFallback = folderMissingFallback,
             folderDisplayName = safeFolder?.name,
-            originalNoteUpdatedAt = activeNote?.updatedAt ?: deletedNote?.updatedAt,
+            originalNoteUpdatedAt = activeMeta?.updatedAt ?: deletedMeta?.updatedAt,
             folderConflict = folderConflict,
             isPreRestoreDraft = isPreRestore,
             siblingDraftsCountForTarget = siblingDraftsCountForTarget

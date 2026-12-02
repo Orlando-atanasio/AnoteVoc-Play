@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -100,14 +101,15 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
-    val theme: Flow<String> = context.dataStore.data.map { it[KEY_THEME] ?: "day" }
-    val viewMode: Flow<String> = context.dataStore.data.map { it[KEY_VIEW_MODE] ?: "list" }
-    val defaultPaper: Flow<String> = context.dataStore.data.map { it[KEY_DEFAULT_PAPER] ?: "MINIMALIST_PRO" }
-    val fontSize: Flow<String> = context.dataStore.data.map { it[KEY_FONT_SIZE] ?: "normal" }
-    val hasLaunched: Flow<Boolean> = context.dataStore.data.map { it[KEY_HAS_LAUNCHED] ?: false }
-    val preRestoreDraftRecords: Flow<List<PreRestoreDraftRecord>> = context.dataStore.data.map {
-        decodePreRestoreRecords(it[KEY_PRE_RESTORE_RECORDS_JSON])
-    }
+    val theme: Flow<String> = context.dataStore.data.map { it[KEY_THEME] ?: "day" }.distinctUntilChanged()
+    val viewMode: Flow<String> = context.dataStore.data.map { it[KEY_VIEW_MODE] ?: "list" }.distinctUntilChanged()
+    val defaultPaper: Flow<String> = context.dataStore.data.map { it[KEY_DEFAULT_PAPER] ?: "MINIMALIST_PRO" }.distinctUntilChanged()
+    val fontSize: Flow<String> = context.dataStore.data.map { it[KEY_FONT_SIZE] ?: "normal" }.distinctUntilChanged()
+    val hasLaunched: Flow<Boolean> = context.dataStore.data.map { it[KEY_HAS_LAUNCHED] ?: false }.distinctUntilChanged()
+    val preRestoreDraftRecords: Flow<List<PreRestoreDraftRecord>> = context.dataStore.data
+        .map { it[KEY_PRE_RESTORE_RECORDS_JSON] }
+        .distinctUntilChanged()
+        .map { decodePreRestoreRecords(it) }
 
     suspend fun setTheme(theme: String) {
         context.dataStore.edit { it[KEY_THEME] = theme }

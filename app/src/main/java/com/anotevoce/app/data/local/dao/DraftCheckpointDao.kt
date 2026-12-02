@@ -1,5 +1,6 @@
 package com.anotevoce.app.data.local.dao
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -8,6 +9,11 @@ import androidx.room.Transaction
 import com.anotevoce.app.data.local.entity.DraftCheckpointEntity
 import kotlinx.coroutines.flow.Flow
 
+data class DraftBlankCheck(
+    @ColumnInfo(name = "title") val title: String,
+    @ColumnInfo(name = "content") val content: String
+)
+
 @Dao
 interface DraftCheckpointDao {
     @Query("SELECT * FROM draft_checkpoint ORDER BY updated_at DESC")
@@ -15,6 +21,20 @@ interface DraftCheckpointDao {
 
     @Query("SELECT * FROM draft_checkpoint ORDER BY updated_at DESC")
     suspend fun getAllCheckpointsList(): List<DraftCheckpointEntity>
+
+    @Query("SELECT COUNT(*) FROM draft_checkpoint WHERE is_new_note = 0")
+    suspend fun countNonNewCheckpoints(): Int
+
+    @Query("SELECT title, content FROM draft_checkpoint WHERE is_new_note = 1 AND (title != '' OR content != '')")
+    suspend fun getCandidateNonEmptyNewNoteCheckpoints(): List<DraftBlankCheck>
+
+    @Query("SELECT COUNT(*) FROM draft_checkpoint WHERE target_note_id = :targetNoteId AND is_new_note = 0")
+    suspend fun countNonNewCheckpointsByTarget(targetNoteId: String): Int
+
+    @Query(
+        "SELECT title, content FROM draft_checkpoint WHERE target_note_id = :targetNoteId AND is_new_note = 1 AND (title != '' OR content != '')"
+    )
+    suspend fun getCandidateNonEmptyNewNoteCheckpointsByTarget(targetNoteId: String): List<DraftBlankCheck>
 
     @Query("SELECT * FROM draft_checkpoint WHERE draft_id = :draftId LIMIT 1")
     suspend fun getByDraftId(draftId: String): DraftCheckpointEntity?

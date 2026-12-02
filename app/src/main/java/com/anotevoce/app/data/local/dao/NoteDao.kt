@@ -4,6 +4,13 @@ import androidx.room.*
 import com.anotevoce.app.data.local.entity.NoteEntity
 import kotlinx.coroutines.flow.Flow
 
+data class NoteRecoveryMetadata(
+    @ColumnInfo(name = "id") val id: String,
+    @ColumnInfo(name = "created_at") val createdAt: Long,
+    @ColumnInfo(name = "updated_at") val updatedAt: Long,
+    @ColumnInfo(name = "deleted_at") val deletedAt: Long?
+)
+
 @Dao
 interface NoteDao {
     @Query("SELECT * FROM note WHERE deleted_at IS NULL ORDER BY is_pinned DESC, updated_at DESC")
@@ -20,6 +27,18 @@ interface NoteDao {
 
     @Query("SELECT * FROM note WHERE id = :id LIMIT 1")
     suspend fun getNoteById(id: String): NoteEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM note WHERE id = :id AND deleted_at IS NOT NULL)")
+    suspend fun isNoteInTrash(id: String): Boolean
+
+    @Query("SELECT id, created_at, updated_at, deleted_at FROM note WHERE id = :id LIMIT 1")
+    suspend fun getRecoveryMetadataById(id: String): NoteRecoveryMetadata?
+
+    @Query("SELECT id, created_at, updated_at, deleted_at FROM note WHERE id IN (:ids)")
+    fun observeRecoveryMetadataByIds(ids: List<String>): Flow<List<NoteRecoveryMetadata>>
+
+    @Query("SELECT id, created_at, updated_at, deleted_at FROM note")
+    fun observeAllRecoveryMetadata(): Flow<List<NoteRecoveryMetadata>>
 
     @Query("SELECT * FROM note WHERE id = :id LIMIT 1")
     fun observeNoteById(id: String): Flow<NoteEntity?>
