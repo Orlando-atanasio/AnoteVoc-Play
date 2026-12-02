@@ -14,6 +14,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 
 private val LightColorScheme = lightColorScheme(
     primary = CopperBrand,
@@ -39,8 +40,6 @@ private val DarkColorScheme = darkColorScheme(
     outline = Color(0xFF373D38)
 )
 
-private val DEFAULT_LIGHT_NAV_DARK_SCRIM = AndroidColor.argb(0x80, 0x1b, 0x1b, 0x1b)
-
 val LocalIsDarkTheme = compositionLocalOf { false }
 
 internal tailrec fun Context.findComponentActivity(): ComponentActivity? = when (this) {
@@ -49,19 +48,58 @@ internal tailrec fun Context.findComponentActivity(): ComponentActivity? = when 
     else -> null
 }
 
+internal object EdgeToEdgeController {
+    @Volatile
+    internal var structuralSetupCount: Int = 0
+        private set
+
+    @Volatile
+    internal var polarityUpdateCount: Int = 0
+        private set
+
+    @Volatile
+    internal var polarityHistoryForTest: MutableList<Boolean>? = null
+
+    internal fun resetTestTracking() {
+        structuralSetupCount = 0
+        polarityUpdateCount = 0
+        polarityHistoryForTest = null
+    }
+
+    internal fun setupWindowOnce(activity: ComponentActivity) {
+        structuralSetupCount++
+        activity.enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.auto(
+                lightScrim = AndroidColor.TRANSPARENT,
+                darkScrim = AndroidColor.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.auto(
+                lightScrim = AndroidColor.TRANSPARENT,
+                darkScrim = AndroidColor.TRANSPARENT
+            )
+        )
+    }
+
+    internal fun updateSystemBarIconPolarity(
+        activity: ComponentActivity,
+        isDarkBackground: Boolean
+    ) {
+        polarityUpdateCount++
+        polarityHistoryForTest?.add(isDarkBackground)
+        val window = activity.window ?: return
+        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+        val useDarkIcons = !isDarkBackground
+        insetsController.isAppearanceLightStatusBars = useDarkIcons
+        insetsController.isAppearanceLightNavigationBars = useDarkIcons
+    }
+}
+
+internal fun ComponentActivity.setupEdgeToEdgeWindow() {
+    EdgeToEdgeController.setupWindowOnce(this)
+}
+
 internal fun ComponentActivity.applyEdgeToEdgeSystemBars(isDarkBackground: Boolean) {
-    enableEdgeToEdge(
-        statusBarStyle = if (isDarkBackground) {
-            SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        } else {
-            SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
-        },
-        navigationBarStyle = if (isDarkBackground) {
-            SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        } else {
-            SystemBarStyle.light(AndroidColor.TRANSPARENT, DEFAULT_LIGHT_NAV_DARK_SCRIM)
-        }
-    )
+    EdgeToEdgeController.updateSystemBarIconPolarity(this, isDarkBackground)
 }
 
 @Composable

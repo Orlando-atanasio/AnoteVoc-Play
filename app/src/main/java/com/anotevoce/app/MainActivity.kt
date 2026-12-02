@@ -22,7 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.anotevoce.app.presentation.MainScreen
 import com.anotevoce.app.presentation.theme.AnoteVoceTheme
-import com.anotevoce.app.presentation.theme.applyEdgeToEdgeSystemBars
+import com.anotevoce.app.presentation.theme.setupEdgeToEdgeWindow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
     private var sharedNoteData by mutableStateOf<Pair<String, String>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        applyEdgeToEdgeSystemBars(isDarkBackground = false)
+        setupEdgeToEdgeWindow()
         super.onCreate(savedInstanceState)
         val app = application as AnoteVoceApp
         handleIntent(intent)

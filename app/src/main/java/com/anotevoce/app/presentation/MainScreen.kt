@@ -202,6 +202,7 @@ fun MainScreen(
     var targetFolderForNewNote by remember { mutableStateOf<String?>(null) }
     var sharedTitle by remember { mutableStateOf("") }
     var sharedContent by remember { mutableStateOf("") }
+    var initialPaperToneForEditor by remember { mutableStateOf(PaperTone.MINIMALIST_PRO) }
     var showShareFolderPickerDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var isCreatingFolderFromShare by remember { mutableStateOf(false) }
@@ -866,6 +867,7 @@ fun MainScreen(
                 },
                 onCreateNewNote = {
                     targetFolderForNewNote = activeFolderId
+                    initialPaperToneForEditor = PaperTone.MINIMALIST_PRO
                     isCreatingNewNote = true
                     scope.launch { drawerState.close() }
                 }
@@ -984,6 +986,7 @@ fun MainScreen(
                             recoveryDraftIdForEditor = null
                             recoveryAsCopyForEditor = false
                             targetFolderForNewNote = activeFolderId
+                            initialPaperToneForEditor = PaperTone.MINIMALIST_PRO
                             isCreatingNewNote = true
                         },
                         containerColor = DarkBrand,
@@ -1253,6 +1256,7 @@ fun MainScreen(
                                         } else {
                                             recoveryDraftIdForEditor = null
                                             recoveryAsCopyForEditor = false
+                                            initialPaperToneForEditor = note.paperTone
                                             editingNoteId = note.id
                                         }
                                     }
@@ -1297,6 +1301,7 @@ fun MainScreen(
                                         } else {
                                             recoveryDraftIdForEditor = null
                                             recoveryAsCopyForEditor = false
+                                            initialPaperToneForEditor = note.paperTone
                                             editingNoteId = note.id
                                         }
                                     }
@@ -1318,6 +1323,7 @@ fun MainScreen(
                     initialFolderId = targetFolderForNewNote ?: activeFolderId,
                     initialTitle = if (editingNoteId == null) sharedTitle else "",
                     initialContent = if (editingNoteId == null) sharedContent else "",
+                    initialPaperTone = initialPaperToneForEditor,
                     recoveryDraftId = recoveryDraftIdForEditor,
                     recoveryAsCopy = recoveryAsCopyForEditor,
                     availableFolders = folders,
@@ -1327,6 +1333,7 @@ fun MainScreen(
                         targetFolderForNewNote = null
                         sharedTitle = ""
                         sharedContent = ""
+                        initialPaperToneForEditor = PaperTone.MINIMALIST_PRO
                         recoveryDraftIdForEditor = null
                         recoveryAsCopyForEditor = false
                     }
@@ -1363,6 +1370,7 @@ fun MainScreen(
                 recoveryDraftIdForEditor = null
                 recoveryAsCopyForEditor = false
                 targetFolderForNewNote = null
+                initialPaperToneForEditor = PaperTone.MINIMALIST_PRO
                 isCreatingNewNote = true
                 showShareFolderPickerDialog = false
             },
@@ -1379,6 +1387,7 @@ fun MainScreen(
                             recoveryDraftIdForEditor = null
                             recoveryAsCopyForEditor = false
                             targetFolderForNewNote = null
+                            initialPaperToneForEditor = PaperTone.MINIMALIST_PRO
                             isCreatingNewNote = true
                             showShareFolderPickerDialog = false
                         },
@@ -1398,6 +1407,7 @@ fun MainScreen(
                                 recoveryDraftIdForEditor = null
                                 recoveryAsCopyForEditor = false
                                 targetFolderForNewNote = f.id
+                                initialPaperToneForEditor = PaperTone.MINIMALIST_PRO
                                 isCreatingNewNote = true
                                 showShareFolderPickerDialog = false
                             },
@@ -1443,6 +1453,7 @@ fun MainScreen(
                     recoveryDraftIdForEditor = null
                     recoveryAsCopyForEditor = false
                     targetFolderForNewNote = newId
+                    initialPaperToneForEditor = PaperTone.MINIMALIST_PRO
                     isCreatingNewNote = true
                 }
             },
@@ -1537,6 +1548,7 @@ fun MainScreen(
             recoveryDraftIdForEditor = checkpoint.draftId
             recoveryAsCopyForEditor = asCopy
             targetFolderForNewNote = item.resolvedFolderId
+            initialPaperToneForEditor = checkpoint.paperTone
             if (asCopy || checkpoint.isNewNote) {
                 editingNoteId = null
                 isCreatingNewNote = true

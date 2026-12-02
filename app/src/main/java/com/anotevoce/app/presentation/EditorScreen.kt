@@ -701,6 +701,7 @@ fun EditorScreen(
     initialFolderId: String?,
     initialTitle: String = "",
     initialContent: String = "",
+    initialPaperTone: PaperTone = PaperTone.MINIMALIST_PRO,
     recoveryDraftId: String? = null,
     recoveryAsCopy: Boolean = false,
     availableFolders: List<Folder>? = null,
@@ -723,7 +724,7 @@ fun EditorScreen(
         mutableStateOf(TextFieldValue(initialContent, TextRange(initialContent.length)))
     }
     var noteFolderId by remember { mutableStateOf(initialFolderId) }
-    var paperTone by remember { mutableStateOf(PaperTone.MINIMALIST_PRO) }
+    var paperTone by remember(sessionNonce) { mutableStateOf(initialPaperTone) }
     var paperPattern by remember { mutableStateOf(PaperPattern.LINHAS) }
     var fontSize by remember { mutableStateOf(FontSize.NORMAL) }
     var isPinned by remember { mutableStateOf(false) }
@@ -1040,13 +1041,17 @@ fun EditorScreen(
 
     val isDarkPaper = paperTone == PaperTone.ELEGANCE_NOIR || paperTone == PaperTone.TECH_DARK
     val parentIsDarkTheme = LocalIsDarkTheme.current
+    val currentParentIsDarkTheme by rememberUpdatedState(parentIsDarkTheme)
     val editorView = LocalView.current
     if (!editorView.isInEditMode) {
         val activity = editorView.context.findComponentActivity()
         DisposableEffect(activity, isDarkPaper, parentIsDarkTheme) {
             activity?.applyEdgeToEdgeSystemBars(isDarkPaper)
+            onDispose {}
+        }
+        DisposableEffect(activity) {
             onDispose {
-                activity?.applyEdgeToEdgeSystemBars(parentIsDarkTheme)
+                activity?.applyEdgeToEdgeSystemBars(currentParentIsDarkTheme)
             }
         }
     }

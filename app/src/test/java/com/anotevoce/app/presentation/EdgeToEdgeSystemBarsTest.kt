@@ -17,6 +17,7 @@ import com.anotevoce.app.domain.model.FontSize
 import com.anotevoce.app.domain.model.Note
 import com.anotevoce.app.domain.model.PaperPattern
 import com.anotevoce.app.domain.model.PaperTone
+import com.anotevoce.app.presentation.theme.EdgeToEdgeController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -43,6 +44,7 @@ class EdgeToEdgeSystemBarsTest {
 
     @Before
     fun setUp() {
+        EdgeToEdgeController.resetTestTracking()
         app = ApplicationProvider.getApplicationContext()
         cleanupStaging()
         runBlocking {
@@ -63,6 +65,7 @@ class EdgeToEdgeSystemBarsTest {
 
     @After
     fun tearDown() {
+        EdgeToEdgeController.resetTestTracking()
         cleanupStaging()
         runBlocking {
             withContext(Dispatchers.IO) {
@@ -180,7 +183,7 @@ class EdgeToEdgeSystemBarsTest {
     }
 
     @Test
-    fun mainActivity_enablesEdgeToEdgeAndSyncsSystemBarsAcrossDayAndNightThemes() {
+    fun mainActivity_enablesEdgeToEdgeOnceAndSyncsPolarityAcrossDayAndNightThemes() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
         try {
@@ -193,25 +196,32 @@ class EdgeToEdgeSystemBarsTest {
                     insetsController.isAppearanceLightNavigationBars
             }
 
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+            val initialPolarityUpdates = EdgeToEdgeController.polarityUpdateCount
+            assertTrue(initialPolarityUpdates >= 1)
             assertTrue(insetsController.isAppearanceLightStatusBars)
             assertTrue(insetsController.isAppearanceLightNavigationBars)
             assertEquals(android.graphics.Color.TRANSPARENT, activity.window.statusBarColor)
 
-            // Alterna para Modo Noite sem recriar a Activity
+            // Alterna para Modo Noite sem recriar a Activity e sem reexecutar enableEdgeToEdge
             runBlocking { app.userPreferencesRepository.setTheme("night") }
             pumpMainLooperUntil {
                 !insetsController.isAppearanceLightStatusBars &&
                     !insetsController.isAppearanceLightNavigationBars
             }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+            assertEquals(initialPolarityUpdates + 1, EdgeToEdgeController.polarityUpdateCount)
             assertFalse(insetsController.isAppearanceLightStatusBars)
             assertFalse(insetsController.isAppearanceLightNavigationBars)
 
-            // Alterna de volta para Modo Dia
+            // Alterna de volta para Modo Dia sem reexecutar enableEdgeToEdge
             runBlocking { app.userPreferencesRepository.setTheme("day") }
             pumpMainLooperUntil {
                 insetsController.isAppearanceLightStatusBars &&
                     insetsController.isAppearanceLightNavigationBars
             }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+            assertEquals(initialPolarityUpdates + 2, EdgeToEdgeController.polarityUpdateCount)
             assertTrue(insetsController.isAppearanceLightStatusBars)
             assertTrue(insetsController.isAppearanceLightNavigationBars)
         } finally {
@@ -221,7 +231,7 @@ class EdgeToEdgeSystemBarsTest {
     }
 
     @Test
-    fun editorScreen_syncsSystemBarContrastWithDarkPaperAndRestoresParentThemeOnClose() {
+    fun editorScreen_opensDarkPaperWithoutTransitoryLightPolarityAndRestoresParentThemeOnClose() {
         runBlocking {
             app.notesRepository.saveNote(
                 Note(
@@ -251,28 +261,171 @@ class EdgeToEdgeSystemBarsTest {
                 findNodeByText(findComposeSemanticsRoots(decorView), "Nota Escura") != null &&
                     insetsController.isAppearanceLightStatusBars
             }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
             assertTrue(insetsController.isAppearanceLightStatusBars)
             assertTrue(insetsController.isAppearanceLightNavigationBars)
 
-            // Abre nota com papel escuro (TECH_DARK) dentro do tema Dia -> ícones das barras ficam claros
+            val history = mutableListOf<Boolean>()
+            EdgeToEdgeController.polarityHistoryForTest = history
+
+            // Abre nota com papel escuro (TECH_DARK) dentro do tema Dia -> vai direto para ícones claros
             clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Nota Escura")!!)
             pumpMainLooperUntil(timeoutMs = 5_000L) {
                 findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Fixar") != null &&
                     !insetsController.isAppearanceLightStatusBars &&
                     !insetsController.isAppearanceLightNavigationBars
             }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+            assertEquals(listOf(true), history)
             assertFalse(insetsController.isAppearanceLightStatusBars)
             assertFalse(insetsController.isAppearanceLightNavigationBars)
 
-            // Fecha editor -> restaura aparência clara do tema Dia
+            // Fecha editor -> restaura aparência clara do tema Dia sem reexecutar enableEdgeToEdge
+            history.clear()
             clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Voltar")!!)
             pumpMainLooperUntil(timeoutMs = 5_000L) {
                 findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Criar nota") != null &&
                     insetsController.isAppearanceLightStatusBars &&
                     insetsController.isAppearanceLightNavigationBars
             }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+            assertEquals(listOf(false), history)
             assertTrue(insetsController.isAppearanceLightStatusBars)
             assertTrue(insetsController.isAppearanceLightNavigationBars)
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun editorScreen_lightPaperInNightThemeAndPaperSwitchingHaveNoTransitoryRestore() {
+        runBlocking {
+            app.userPreferencesRepository.setTheme("night")
+            app.notesRepository.saveNote(
+                Note(
+                    id = "note-light-paper",
+                    folderId = null,
+                    title = "Nota Clara",
+                    content = "Texto no papel claro",
+                    paperTone = PaperTone.MINIMALIST_PRO,
+                    paperPattern = PaperPattern.LINHAS,
+                    fontSize = FontSize.NORMAL,
+                    isPinned = false,
+                    createdAt = 1_000L,
+                    updatedAt = 2_000L,
+                    deletedAt = null,
+                    deletedWithFolder = false
+                )
+            )
+        }
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val decorView = activity.window.decorView
+            val insetsController = WindowCompat.getInsetsController(activity.window, decorView)
+
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Nota Clara") != null &&
+                    !insetsController.isAppearanceLightStatusBars &&
+                    !insetsController.isAppearanceLightNavigationBars
+            }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+            assertFalse(insetsController.isAppearanceLightStatusBars)
+            assertFalse(insetsController.isAppearanceLightNavigationBars)
+
+            val history = mutableListOf<Boolean>()
+            EdgeToEdgeController.polarityHistoryForTest = history
+
+            // Entra no Editor com papel claro dentro do tema Noite -> ícones escuros
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Nota Clara")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Papel") != null &&
+                    insetsController.isAppearanceLightStatusBars &&
+                    insetsController.isAppearanceLightNavigationBars
+            }
+            assertEquals(listOf(false), history)
+            assertTrue(insetsController.isAppearanceLightStatusBars)
+            assertTrue(insetsController.isAppearanceLightNavigationBars)
+
+            // Abre seletor de papel e troca de papel claro -> escuro sem restauração transitória
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Papel")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Tech Dark") != null
+            }
+
+            history.clear()
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Tech Dark")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                !insetsController.isAppearanceLightStatusBars &&
+                    !insetsController.isAppearanceLightNavigationBars
+            }
+            assertEquals(listOf(true), history)
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+
+            // Troca de papel escuro -> claro sem restauração transitória
+            history.clear()
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Minimalist Pro")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                insetsController.isAppearanceLightStatusBars &&
+                    insetsController.isAppearanceLightNavigationBars
+            }
+            assertEquals(listOf(false), history)
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+
+            // Fecha seletor e Editor -> restaura tema pai Noite (ícones claros)
+            history.clear()
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Voltar")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Criar nota") != null &&
+                    !insetsController.isAppearanceLightStatusBars &&
+                    !insetsController.isAppearanceLightNavigationBars
+            }
+            assertEquals(listOf(true), history)
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+            assertFalse(insetsController.isAppearanceLightStatusBars)
+            assertFalse(insetsController.isAppearanceLightNavigationBars)
+        } finally {
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun activityRecreation_preservesConsistentEdgeToEdgeAndThemePolarity() {
+        runBlocking {
+            app.userPreferencesRepository.setTheme("night")
+        }
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val firstActivity = controller.get()
+            val firstController = WindowCompat.getInsetsController(firstActivity.window, firstActivity.window.decorView)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByText(findComposeSemanticsRoots(firstActivity.window.decorView), "Todas no meu phone") != null &&
+                    !firstController.isAppearanceLightStatusBars &&
+                    !firstController.isAppearanceLightNavigationBars
+            }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
+
+            // Recria a Activity (ex.: mudança de configuração) e valida consistência visual
+            controller.recreate()
+            val recreatedActivity = controller.get()
+            val recreatedController = WindowCompat.getInsetsController(
+                recreatedActivity.window,
+                recreatedActivity.window.decorView
+            )
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByText(findComposeSemanticsRoots(recreatedActivity.window.decorView), "Todas no meu phone") != null &&
+                    !recreatedController.isAppearanceLightStatusBars &&
+                    !recreatedController.isAppearanceLightNavigationBars
+            }
+
+            assertEquals(2, EdgeToEdgeController.structuralSetupCount)
+            assertFalse(recreatedController.isAppearanceLightStatusBars)
+            assertFalse(recreatedController.isAppearanceLightNavigationBars)
+            assertEquals(android.graphics.Color.TRANSPARENT, recreatedActivity.window.statusBarColor)
         } finally {
             controller.pause().stop().destroy()
             ShadowLooper.idleMainLooper()
@@ -299,6 +452,7 @@ class EdgeToEdgeSystemBarsTest {
                     !insetsController.isAppearanceLightNavigationBars
             }
 
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
             assertNotNull(
                 findNodeByText(findComposeSemanticsRoots(decorView), "Recuperação de Restauração Interrompida")
             )
@@ -309,6 +463,7 @@ class EdgeToEdgeSystemBarsTest {
             pumpMainLooperUntil(timeoutMs = 5_000L) {
                 findNodeByText(findComposeSemanticsRoots(decorView), "Todas no meu phone") != null
             }
+            assertEquals(1, EdgeToEdgeController.structuralSetupCount)
             assertFalse(insetsController.isAppearanceLightStatusBars)
             assertFalse(insetsController.isAppearanceLightNavigationBars)
         } finally {
