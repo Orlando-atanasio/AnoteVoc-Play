@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -21,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.anotevoce.app.presentation.MainScreen
 import com.anotevoce.app.presentation.theme.AnoteVoceTheme
+import com.anotevoce.app.presentation.theme.applyEdgeToEdgeSystemBars
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,6 +37,7 @@ class MainActivity : ComponentActivity() {
     private var sharedNoteData by mutableStateOf<Pair<String, String>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        applyEdgeToEdgeSystemBars(isDarkBackground = false)
         super.onCreate(savedInstanceState)
         val app = application as AnoteVoceApp
         handleIntent(intent)
@@ -74,12 +77,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            when (val currentGate = gate) {
-                StartupRecoveryGate.Recovering -> {
-                    AnoteVoceTheme(themePreference = "day") {
-                        Surface(modifier = Modifier.fillMaxSize()) {
+            val theme by app.userPreferencesRepository.theme.collectAsState(initial = "day")
+
+            AnoteVoceTheme(themePreference = theme) {
+                Surface(modifier = Modifier.fillMaxSize()) {
+                    when (val currentGate = gate) {
+                        StartupRecoveryGate.Recovering -> {
                             Box(
-                                modifier = Modifier.fillMaxSize().padding(24.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .systemBarsPadding()
+                                    .padding(24.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(
@@ -94,13 +102,12 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                    }
-                }
-                is StartupRecoveryGate.Failed -> {
-                    AnoteVoceTheme(themePreference = "day") {
-                        Surface(modifier = Modifier.fillMaxSize()) {
+                        is StartupRecoveryGate.Failed -> {
                             Box(
-                                modifier = Modifier.fillMaxSize().padding(24.dp),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .systemBarsPadding()
+                                    .padding(24.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(
@@ -128,12 +135,7 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
-                    }
-                }
-                StartupRecoveryGate.Ready -> {
-                    val theme by app.userPreferencesRepository.theme.collectAsState(initial = "day")
-                    AnoteVoceTheme(themePreference = theme) {
-                        Surface(modifier = Modifier.fillMaxSize()) {
+                        StartupRecoveryGate.Ready -> {
                             MainScreen(
                                 app = app,
                                 currentTheme = theme,

@@ -999,6 +999,8 @@ fun MainScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(paddingValues)
+                    .consumeWindowInsets(paddingValues)
+                    .imePadding()
                     .background(MaterialTheme.colorScheme.background)
             ) {
                 // Barra de busca expansível na tela principal (indisponível na área Apagados)

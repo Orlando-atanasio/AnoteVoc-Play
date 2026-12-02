@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -1038,6 +1039,17 @@ fun EditorScreen(
     }
 
     val isDarkPaper = paperTone == PaperTone.ELEGANCE_NOIR || paperTone == PaperTone.TECH_DARK
+    val parentIsDarkTheme = LocalIsDarkTheme.current
+    val editorView = LocalView.current
+    if (!editorView.isInEditMode) {
+        val activity = editorView.context.findComponentActivity()
+        DisposableEffect(activity, isDarkPaper, parentIsDarkTheme) {
+            activity?.applyEdgeToEdgeSystemBars(isDarkPaper)
+            onDispose {
+                activity?.applyEdgeToEdgeSystemBars(parentIsDarkTheme)
+            }
+        }
+    }
     val textColor = if (isDarkPaper) Color(0xFFF1EEE7) else Color(0xFF292B27)
     val mutedTextColor = if (isDarkPaper) Color(0xFF9E9C96) else Color(0xFF7D7B72)
     // Linhas e pontilhados visíveis com contraste equilibrado
@@ -1275,11 +1287,15 @@ fun EditorScreen(
                 )
             },
             bottomBar = {
-                // Barra de Formatação Sticky acima do Teclado
+                // Barra de Formatação Sticky acima da barra de navegação e do teclado (sem dupla compensação)
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .imePadding(),
+                        .windowInsetsPadding(
+                            WindowInsets.navigationBars
+                                .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                                .union(WindowInsets.ime)
+                        ),
                     color = if (isDarkPaper) Color(0xFF242825) else Color(0xFFFFFFFF),
                     shadowElevation = 8.dp
                 ) {
