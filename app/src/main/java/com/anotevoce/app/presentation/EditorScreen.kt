@@ -684,6 +684,14 @@ internal fun DoneChecklistItemRow(
     }
 }
 
+internal fun shouldCollectFoldersInEditor(
+    availableFolders: List<Folder>?,
+    hasCreatedFolderInEditor: Boolean,
+    noteFolderId: String?
+): Boolean = availableFolders == null ||
+    hasCreatedFolderInEditor ||
+    (noteFolderId != null && availableFolders.none { it.id == noteFolderId })
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditorScreen(
@@ -730,9 +738,11 @@ fun EditorScreen(
     var newFolderNameInEditor by remember { mutableStateOf("") }
 
     var hasCreatedFolderInEditor by remember { mutableStateOf(false) }
-    val shouldCollectFoldersInEditor = availableFolders == null ||
-        hasCreatedFolderInEditor ||
-        (noteFolderId != null && availableFolders.none { it.id == noteFolderId })
+    val shouldCollectFoldersInEditor = shouldCollectFoldersInEditor(
+        availableFolders = availableFolders,
+        hasCreatedFolderInEditor = hasCreatedFolderInEditor,
+        noteFolderId = noteFolderId
+    )
     val activeFoldersFlowInEditor = remember(app) { app.notesRepository.getActiveFolders() }
     val collectedFoldersInEditor by produceState(
         initialValue = availableFolders ?: emptyList(),
@@ -746,7 +756,7 @@ fun EditorScreen(
     val folders = if (shouldCollectFoldersInEditor) {
         collectedFoldersInEditor
     } else {
-        availableFolders
+        availableFolders ?: emptyList()
     }
 
     // Checklist interativo

@@ -62,7 +62,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], qualifiers = "w411dp-h915dp")
 class MainScreenCollectorAndRecompositionOptimizationTest {
 
     private lateinit var app: AnoteVoceApp
@@ -213,8 +213,84 @@ class MainScreenCollectorAndRecompositionOptimizationTest {
         action!!.action?.invoke()
     }
 
+    private fun longClickNode(node: SemanticsNode) {
+        var current: SemanticsNode? = node
+        var action = current?.config?.getOrNull(SemanticsActions.OnLongClick)
+        while (action == null && current != null) {
+            current = current.parent
+            action = current?.config?.getOrNull(SemanticsActions.OnLongClick)
+        }
+        assertNotNull("Expected long-clickable node or ancestor", action)
+        action!!.action?.invoke()
+    }
+
+    private fun findEditableNodeByText(roots: List<SemanticsNode>, text: String): SemanticsNode? {
+        fun search(node: SemanticsNode): SemanticsNode? {
+            if (node.config.getOrNull(SemanticsActions.SetText) != null) {
+                val editable = node.config.getOrNull(SemanticsProperties.EditableText)?.text
+                val texts = node.config.getOrNull(SemanticsProperties.Text)?.map { it.text } ?: emptyList()
+                val childTexts = node.children.flatMap { child ->
+                    child.config.getOrNull(SemanticsProperties.Text)?.map { it.text } ?: emptyList()
+                }
+                if (editable == text || texts.contains(text) || childTexts.contains(text)) {
+                    return node
+                }
+            }
+            for (child in node.children) {
+                search(child)?.let { return it }
+            }
+            return null
+        }
+        for (root in roots) {
+            search(root)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findClickableNodeByText(roots: List<SemanticsNode>, text: String): SemanticsNode? {
+        fun hasClickAncestor(node: SemanticsNode): Boolean {
+            var current: SemanticsNode? = node
+            while (current != null) {
+                if (current.config.getOrNull(SemanticsActions.OnClick) != null) return true
+                current = current.parent
+            }
+            return false
+        }
+        fun search(node: SemanticsNode): SemanticsNode? {
+            val texts = node.config.getOrNull(SemanticsProperties.Text) ?: emptyList()
+            if (texts.any { it.text == text } && hasClickAncestor(node)) {
+                return node
+            }
+            for (child in node.children) {
+                search(child)?.let { return it }
+            }
+            return null
+        }
+        for (root in roots) {
+            search(root)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findDrawerNodeByText(roots: List<SemanticsNode>, text: String): SemanticsNode? {
+        val searchToggle = findNodeByTag(roots, "drawer_folder_search_toggle") ?: return null
+        var drawerContainer: SemanticsNode? = searchToggle.parent
+        while (drawerContainer != null &&
+            findNodeByText(listOf(drawerContainer), "MINHAS PASTAS", substring = true) == null
+        ) {
+            drawerContainer = drawerContainer.parent
+        }
+        val targetRoot = drawerContainer ?: return null
+        return findNodeByText(listOf(targetRoot), text)
+    }
+
     private fun setTextOnNode(node: SemanticsNode, text: String) {
-        val setText = node.config.getOrNull(SemanticsActions.SetText)
+        var current: SemanticsNode? = node
+        var setText = current?.config?.getOrNull(SemanticsActions.SetText)
+        while (setText == null && current != null) {
+            current = current.parent
+            setText = current?.config?.getOrNull(SemanticsActions.SetText)
+        }
         assertNotNull("Expected editable node with SetText", setText)
         setText!!.action?.invoke(AnnotatedString(text))
     }
@@ -787,6 +863,246 @@ class MainScreenCollectorAndRecompositionOptimizationTest {
             }
         } finally {
             inMemoryDb.close()
+        }
+    }
+
+    @Test
+    fun shouldCollectFoldersInEditor_andShareFolderPickerSuspension_avoidDuplicateSubscriptions() {
+        val folderA = Folder(id = "f-a", name = "A", normalizedName = "a", createdAt = 1L, updatedAt = 1L, deletedAt = null)
+
+        // Sem pasta faltando e com availableFolders vindo da MainScreen -> 0 coletores adicionais
+        assertFalse(shouldCollectFoldersInEditor(availableFolders = listOf(folderA), hasCreatedFolderInEditor = false, noteFolderId = null))
+        assertFalse(shouldCollectFoldersInEditor(availableFolders = listOf(folderA), hasCreatedFolderInEditor = false, noteFolderId = "f-a"))
+        // Coleta sob demanda apenas quando autônomo, após criar pasta no editor ou se faltar o folderId
+        assertTrue(shouldCollectFoldersInEditor(availableFolders = null, hasCreatedFolderInEditor = false, noteFolderId = "f-a"))
+        assertTrue(shouldCollectFoldersInEditor(availableFolders = listOf(folderA), hasCreatedFolderInEditor = true, noteFolderId = "f-a"))
+        assertTrue(shouldCollectFoldersInEditor(availableFolders = listOf(folderA), hasCreatedFolderInEditor = false, noteFolderId = "f-missing"))
+
+        // Verifica também que shouldCollectFolders retoma no diálogo de compartilhamento e suspende ao abrir o editor
+        val collectorStarts = AtomicInteger(0)
+        val activeCollectors = AtomicInteger(0)
+        val foldersFlow = kotlinx.coroutines.flow.MutableStateFlow(listOf(folderA))
+            .onStart {
+                collectorStarts.incrementAndGet()
+                activeCollectors.incrementAndGet()
+            }
+            .onCompletion {
+                activeCollectors.decrementAndGet()
+            }
+
+        var isEditorVisible by mutableStateOf(false)
+        var showShareFolderPickerDialog by mutableStateOf(false)
+        var observedCount = -1
+
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        var composeView: ComposeView? = null
+        try {
+            composeView = ComposeView(activity).apply {
+                setContent {
+                    MaterialTheme {
+                        val shouldCollectFolders = !isEditorVisible || showShareFolderPickerDialog
+                        val collected by collectStateWhileActive(
+                            flow = foldersFlow,
+                            active = shouldCollectFolders,
+                            initial = emptyList()
+                        )
+                        observedCount = collected.size
+                    }
+                }
+            }
+            activity.setContentView(composeView)
+            pumpMainLooperUntil { observedCount == 1 && activeCollectors.get() == 1 }
+            assertEquals(1, activeCollectors.get())
+            assertEquals(1, collectorStarts.get())
+
+            // Abre editor sem diálogo de compartilhamento -> suspende coletor da MainScreen
+            isEditorVisible = true
+            pumpMainLooperUntil { activeCollectors.get() == 0 }
+            assertEquals(0, activeCollectors.get())
+
+            // Abre diálogo de compartilhamento sobre o editor -> retoma para listar pastas
+            showShareFolderPickerDialog = true
+            pumpMainLooperUntil { activeCollectors.get() == 1 }
+            assertEquals(1, activeCollectors.get())
+
+            // Fecha diálogo mantendo editor aberto -> suspende novamente
+            showShareFolderPickerDialog = false
+            pumpMainLooperUntil { activeCollectors.get() == 0 }
+            assertEquals(0, activeCollectors.get())
+        } finally {
+            (composeView?.parent as? ViewGroup)?.removeView(composeView)
+            composeView?.disposeComposition()
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    @Test
+    fun mainScreen_updatesUiAcrossCreateEditPinTrashRestoreFoldersAndNavigation() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        var composeView: ComposeView? = null
+        try {
+            composeView = ComposeView(activity).apply {
+                setContent {
+                    MaterialTheme {
+                        MainScreen(app = app, currentTheme = "day")
+                    }
+                }
+            }
+            activity.setContentView(composeView)
+            val decorView = activity.window.decorView
+
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Todas no meu phone") != null
+            }
+
+            // 1) Criar nova nota via FAB -> EditorScreen -> voltar para MainScreen
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Criar nota")!!)
+            pumpMainLooperUntil {
+                findEditableNodeByText(findComposeSemanticsRoots(decorView), "Título...") != null
+            }
+            setTextOnNode(findEditableNodeByText(findComposeSemanticsRoots(decorView), "Título...")!!, "Nota E2E")
+            setTextOnNode(findEditableNodeByText(findComposeSemanticsRoots(decorView), "Comece a escrever...")!!, "Corpo inicial")
+            ShadowLooper.idleMainLooper()
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Voltar")!!)
+
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                val roots = findComposeSemanticsRoots(decorView)
+                findEditableNodeByText(roots, "Nota E2E") == null &&
+                    findNodeByContentDescription(roots, "Criar nota") != null &&
+                    findNodeByText(roots, "Nota E2E") != null
+            }
+            assertNotNull(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E"))
+
+            // 2) Editar e Fixar nota na MainScreen -> verificar atualização na lista e em Fixadas
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findEditableNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E") != null &&
+                    findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Fixar") != null
+            }
+            val titleNodeForEdit = findEditableNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E")
+            assertNotNull(
+                "Expected editable title node 'Nota E2E'. Tree:\n" + dumpSemantics(findComposeSemanticsRoots(decorView)),
+                titleNodeForEdit
+            )
+            setTextOnNode(titleNodeForEdit!!, "Nota E2E Editada")
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Fixar")!!)
+            ShadowLooper.idleMainLooper()
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Voltar")!!)
+
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                val roots = findComposeSemanticsRoots(decorView)
+                findEditableNodeByText(roots, "Nota E2E Editada") == null &&
+                    findNodeByContentDescription(roots, "Criar nota") != null &&
+                    findNodeByText(roots, "Nota E2E Editada") != null
+            }
+            assertNotNull(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada"))
+
+            // Abre gaveta -> navega para Fixadas e confirma nota fixada
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Menu")!!)
+            pumpMainLooperUntil {
+                findDrawerNodeByText(findComposeSemanticsRoots(decorView), "Fixadas") != null
+            }
+            clickNode(findDrawerNodeByText(findComposeSemanticsRoots(decorView), "Fixadas")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada") != null &&
+                    findNodeByText(findComposeSemanticsRoots(decorView), "1 nota") != null
+            }
+            assertNotNull(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada"))
+
+            // 3) Criar pasta no Drawer e verificar atualização
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Menu")!!)
+            pumpMainLooperUntil {
+                findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Criar pasta") != null
+            }
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Criar pasta")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Nome da pasta") != null
+            }
+            setTextOnNode(findNodeByText(findComposeSemanticsRoots(decorView), "Nome da pasta")!!, "Leitura")
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Criar pasta")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findDrawerNodeByText(findComposeSemanticsRoots(decorView), "Leitura") != null
+            }
+            // Seleciona Todas no meu phone no Drawer
+            clickNode(findDrawerNodeByText(findComposeSemanticsRoots(decorView), "Todas no meu phone")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada") != null
+            }
+            assertNull(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Desfazer"))
+
+            // 4) Apagar nota via seleção múltipla -> confirmar em Apagados -> Restaurar
+            longClickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada")!!)
+            pumpMainLooperUntil {
+                findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Excluir selecionadas") != null
+            }
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Excluir selecionadas")!!)
+            pumpMainLooperUntil {
+                findClickableNodeByText(findComposeSemanticsRoots(decorView), "Mover para lixeira") != null
+            }
+            clickNode(findClickableNodeByText(findComposeSemanticsRoots(decorView), "Mover para lixeira")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByTag(findComposeSemanticsRoots(decorView), "empty_notes_message") != null
+            }
+
+            // Navega para Apagados via Drawer -> restaura a nota
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Menu")!!)
+            pumpMainLooperUntil {
+                findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Apagados") != null
+            }
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Apagados")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada") != null
+            }
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Restaurar") != null
+            }
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Restaurar")!!)
+            pumpMainLooperUntil(timeoutMs = 5_000L) {
+                findNodeByTag(findComposeSemanticsRoots(decorView), "empty_notes_message") != null
+            }
+
+            // Volta para Todas no meu phone -> nota restaurada aparece novamente
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Menu")!!)
+            pumpMainLooperUntil {
+                findDrawerNodeByText(findComposeSemanticsRoots(decorView), "Todas no meu phone") != null
+            }
+            clickNode(findDrawerNodeByText(findComposeSemanticsRoots(decorView), "Todas no meu phone")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada") != null
+            }
+            assertNotNull(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada"))
+
+            // 5) Navegação para Configurações -> Dicas e Orientações -> Voltar -> Pro -> Voltar
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Configurações")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Dicas e Orientações") != null
+            }
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Dicas e Orientações")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "GUIA RÁPIDO") != null
+            }
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Voltar")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Conhecer AnoteVocê Pro") != null
+            }
+            clickNode(findNodeByText(findComposeSemanticsRoots(decorView), "Conhecer AnoteVocê Pro")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "FEITO PARA QUEM AMA ANOTAR") != null
+            }
+            clickNode(findNodeByContentDescription(findComposeSemanticsRoots(decorView), "Voltar")!!)
+            pumpMainLooperUntil {
+                findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada") != null
+            }
+            assertNotNull(findNodeByText(findComposeSemanticsRoots(decorView), "Nota E2E Editada"))
+        } finally {
+            (composeView?.parent as? ViewGroup)?.removeView(composeView)
+            composeView?.disposeComposition()
+            controller.pause().stop().destroy()
+            ShadowLooper.idleMainLooper()
         }
     }
 }

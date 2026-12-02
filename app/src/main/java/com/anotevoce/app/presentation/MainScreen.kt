@@ -374,6 +374,12 @@ fun MainScreen(
     // Seleção múltipla de notas (para exclusão rápida, etc.)
     val selectedNoteIds = remember { mutableStateListOf<String>() }
     val isSelectionMode = selectedNoteIds.isNotEmpty()
+    val visibleSelectedIds by remember {
+        derivedStateOf { AppSearch.filterVisibleSelection(selectedNoteIds, filteredNotes) }
+    }
+    val visibleSelectedIdSet by remember {
+        derivedStateOf { visibleSelectedIds.toHashSet() }
+    }
     var showBatchDeleteConfirmDialog by remember { mutableStateOf(false) }
 
     // Mantém a seleção restrita apenas às notas atualmente visíveis na lista filtrada
@@ -705,10 +711,8 @@ fun MainScreen(
     }
 
     if (showBatchDeleteConfirmDialog) {
-        val visibleSelectedIds = remember(selectedNoteIds.toList(), filteredNotes) {
-            AppSearch.filterVisibleSelection(selectedNoteIds, filteredNotes)
-        }
-        val count = visibleSelectedIds.size
+        val dialogSelectedIds = visibleSelectedIds
+        val count = dialogSelectedIds.size
         LaunchedEffect(count) {
             if (count == 0) {
                 showBatchDeleteConfirmDialog = false
@@ -730,7 +734,7 @@ fun MainScreen(
                     Button(
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                         onClick = {
-                            val idsToDelete = AppSearch.filterVisibleSelection(selectedNoteIds, filteredNotes)
+                            val idsToDelete = dialogSelectedIds.toList()
                             if (idsToDelete.isEmpty()) {
                                 showBatchDeleteConfirmDialog = false
                                 return@Button
@@ -864,7 +868,7 @@ fun MainScreen(
         Scaffold(
             topBar = {
                 if (isSelectionMode) {
-                    val visibleSelectedCount = AppSearch.filterVisibleSelection(selectedNoteIds, filteredNotes).size
+                    val visibleSelectedCount = visibleSelectedIds.size
                     TopAppBar(
                         title = {
                             Text(
@@ -1213,7 +1217,7 @@ fun MainScreen(
                             key = { it.id },
                             contentType = { "grid" }
                         ) { note ->
-                            val isSelected = selectedNoteIds.contains(note.id)
+                            val isSelected = note.id in visibleSelectedIdSet
                             val originFolderName = AppSearch.resolveOriginFolderName(note.folderId, activeFoldersById)
                             NoteCard(
                                 note = note,
@@ -1258,7 +1262,7 @@ fun MainScreen(
                             key = { it.id },
                             contentType = { viewMode }
                         ) { note ->
-                            val isSelected = selectedNoteIds.contains(note.id)
+                            val isSelected = note.id in visibleSelectedIdSet
                             val originFolderName = AppSearch.resolveOriginFolderName(note.folderId, activeFoldersById)
                             NoteCard(
                                 note = note,
