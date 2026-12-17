@@ -43,6 +43,8 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -708,6 +710,8 @@ fun EditorScreen(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
 
     val sessionNonce = rememberSaveable { UUID.randomUUID().toString() }
@@ -1403,7 +1407,11 @@ fun EditorScreen(
 
                         // Seletor de Papel (Pill com thumbnail/cor)
                         Surface(
-                            onClick = { showPaperSheet = true },
+                            onClick = {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                showPaperSheet = true
+                            },
                             shape = RoundedCornerShape(16.dp),
                             color = if (isDarkPaper) Color(0xFF333834) else Color(0xFFF0ECE4)
                         ) {
@@ -1694,7 +1702,7 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
                 ) {
                     Text(
                         text = "Estilo do Papel",
@@ -1702,10 +1710,10 @@ fun EditorScreen(
                         fontWeight = FontWeight.Bold,
                         color = textColor
                     )
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     Text("9 Papéis Exclusivos", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = mutedTextColor)
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     val papers = PaperTone.entries
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1781,9 +1789,9 @@ fun EditorScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(20.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     Text("Pauta / Linhas", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = mutedTextColor)
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1816,7 +1824,7 @@ fun EditorScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(24.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                 }
             }
         }
