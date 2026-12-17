@@ -1684,13 +1684,16 @@ fun EditorScreen(
 
         // Modal de Seleção de Papel
         if (showPaperSheet) {
+            val paperSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ModalBottomSheet(
                 onDismissRequest = { showPaperSheet = false },
+                sheetState = paperSheetState,
                 containerColor = if (isDarkPaper) Color(0xFF242825) else Color(0xFFFAF8F2)
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
                     Text(
@@ -1794,6 +1797,7 @@ fun EditorScreen(
                                     notifySessionChanged(immediate = true)
                                 },
                                 modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(
                                     containerColor = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent
@@ -1803,6 +1807,8 @@ fun EditorScreen(
                                 Text(
                                     text = pattern.displayName,
                                     fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
                                     color = textColor
                                 )
